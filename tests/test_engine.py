@@ -275,10 +275,17 @@ if _sh.which(FAKE) or os.access(FAKE, os.X_OK):
     s = smart2.query_drive("pd2", "pd2", "ata", "")
     check("win pd2 -d auto retry works", s.model.startswith("WDC"), s.model)
 
-    # non-elevated: scan returns nothing at all
+    # non-elevated: scan returns nothing at all. On Linux a glob fallback
+    # then reports any REAL disks on the test machine (CI runners have an
+    # NVMe drive), so emptiness is only guaranteed on Windows where the
+    # pd-probe uses the (failing) fake smartctl.
     os.environ["FAKE_NO_SCAN"] = "1"
     found2 = smart2.scan_drives(None)
-    check("win non-elevated scan empty", found2 == [], found2)
+    if sys.platform == "win32":
+        check("win non-elevated scan empty", found2 == [], found2)
+    else:
+        check("win non-elevated scan falls back to glob",
+              all(f["device"].startswith("/dev/") for f in found2), found2)
     del os.environ["FAKE_NO_SCAN"]
     del os.environ["DW_SMARTCTL"]
     print(f"PASSED {PASS}  FAILED {FAIL}")
