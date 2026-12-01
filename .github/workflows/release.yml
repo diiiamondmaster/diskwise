@@ -1,0 +1,108 @@
+name: release
+
+# Build DiskWise for Windows + Linux on every version tag and attach the
+# zips to a GitHub Release.  Also runs the engine tests as a gate.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Engine tests (parser/scoring/updater)
+        run: python3 tests/test_engine.py
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win64
+            artifact: DiskWise-win64.zip
+          - os: ubuntu-latest
+            platform: linux64
+            artifact: DiskWise-linux64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+      - name: Build with PyInstaller
+        working-directory: build
+        run: pyinstaller --clean --noconfirm diskwise.spec
+      - name: Smoke-run the binary (demo mode, 5s)
+        if: matrix.platform == 'linux64'
+        env:
+          DISPLAY: ":99"
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb xauth
+          Xvfb :99 -screen 0 1280x800x24 &
+          sleep 2
+          timeout 8 ./build/dist/DiskWise --demo || code=$?
+          # timeout exits 124 when the app stayed alive the whole 8s: that is success
+          [ "${code:-0}" = "124" ] || [ "${code:-0}" = "0" ]
+      - name: Package zip (Windows)
+        if: matrix.platform == 'win64'
+        shell: pwsh
+        run: |
+          $staging = "staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item build/dist/DiskWise.exe $staging/
+          @'
+          @echo off
+          rem Auto-elevate: SMART data needs admin rights
+          net session >nul 2>&1
+          if %errorlevel% neq 0 (
+              powershell -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+              exit /b
+          )
+          cd /d "%~dp0"
+          start "" DiskWise.exe
+          '@ | Set-Content "$staging/DiskWise.bat" -Encoding ASCII
+          Compress-Archive -Path "$staging/*" -DestinationPath ${{ matrix.artifact }} -Force
+      - name: Package zip (Linux)
+        if: matrix.platform == 'linux64'
+        run: |
+          mkdir -p staging
+          cp build/dist/DiskWise staging/
+          chmod +x staging/DiskWise
+          printf '#!/bin/sh\n# SMART data needs root; re-exec with sudo if not root\n[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"\ncd "$(dirname "$0")"\nexec ./DiskWise "$@"\n' > staging/diskwise.sh
+          chmod +x staging/diskwise.sh
+          zip -r ${{ matrix.artifact }} staging/*
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            DiskWise-win64.zip
+            DiskWise-linux64.zip
