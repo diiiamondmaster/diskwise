@@ -1,0 +1,15 @@
+# runtime artifacts
+__pycache__/
+*.pyc
+build/dist/
+build/work/
+dist/
+*.egg-info/
+.venv/
+
+# app config written at runtime (never commit user settings)
+config.json
+
+# test/shots output
+shots/
+/tmp/
