@@ -32,9 +32,9 @@ exe = EXE(
     disable_windowed_traceback=False,
     argv_emulation=False,
     icon=None,  # set "assets/icon.ico" when an icon is added
-    # UAC manifest: requireAdministrator (SMART needs an elevated handle)
-    # + per-monitor DPI awareness, baked into DiskWise.exe so Windows asks
-    # for admin at launch - no launcher .bat elevation needed.
-    # NOTE: manifest is an EXE() parameter; Analysis silently ignores it.
+    # Always-admin: PyInstaller rewrites requestedExecutionLevel from the
+    # uac_admin flag (the manifest XML's level is overridden), so set it
+    # here; the manifest file still supplies the PerMonitorV2 DPI section.
+    uac_admin=True,
     manifest="diskwise.manifest",
 )

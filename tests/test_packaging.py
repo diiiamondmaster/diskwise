@@ -57,6 +57,7 @@ check("linux zip has binary+sh", "cp build/dist/DiskWise staging/" in wf
       and "diskwise.sh" in wf)
 spec = (ROOT / "build/diskwise.spec").read_text()
 check("exe manifest requires admin", 'manifest="diskwise.manifest"' in spec
+      and "uac_admin=True" in spec
       and (ROOT / "build/diskwise.manifest").exists()
       and "requireAdministrator" in (ROOT / "build/diskwise.manifest").read_text())
 check("manifest has dpi awareness", "PerMonitorV2" in
