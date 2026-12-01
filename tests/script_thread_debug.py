@@ -1,0 +1,11 @@
+sleep(4000)
+mon = app.monitor
+print("thread alive:", mon._thread.is_alive() if mon._thread else None)
+print("demo_tick:", mon._demo_tick)
+print("last_error:", mon.last_error)
+print("hist len:", len(app.snap_by_key.get("dw0").temp_history) if "dw0" in app.snap_by_key else "no dw0")
+sleep(4000)
+print("after 4s more - demo_tick:", mon._demo_tick)
+print("hist len:", len(app.snap_by_key.get("dw0").temp_history) if "dw0" in app.snap_by_key else "no dw0")
+print("thread alive:", mon._thread.is_alive() if mon._thread else None)
+print("DONE")
