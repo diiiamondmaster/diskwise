@@ -7,6 +7,7 @@ so the whole UI scales for HiDPI / accessibility / taste.
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -109,7 +110,7 @@ class Theme:
                 self.p["accent"] = accent
             except ValueError:
                 pass
-        self.scale = min(1.6, max(0.75, float(cfg.get("ui_scale", 1.0))))
+        self.scale = resolve_scale(cfg)
         density = cfg.get("density", "comfortable")
         pad = {"compact": 0.78, "comfortable": 1.0, "spacious": 1.3}[density] \
             if density in ("compact", "comfortable", "spacious") else 1.0
@@ -187,6 +188,45 @@ class Theme:
 
 
 # ------------------------------------------------------------------ helpers
+def screen_dpi() -> float:
+    """Real screen DPI if Tk is up, else 96. Windows DPI awareness must be
+    enabled BEFORE the Tk root is created for this to report >96 on HiDPI."""
+    try:
+        import tkinter as tk
+        root = tk._default_root
+        if root is not None:
+            return float(root.winfo_fpixels("1i"))
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            from ctypes import windll
+            dc = windll.user32.GetDC(0)
+            dpi = windll.gdi32.GetDeviceCaps(dc, 88)  # LOGPIXELSX
+            windll.user32.ReleaseDC(0, dc)
+            if dpi:
+                return float(dpi)
+    except Exception:
+        pass
+    return 96.0
+
+
+def resolve_scale(cfg: dict) -> float:
+    """UI scale: explicit user setting wins; 0/auto derives from screen DPI.
+
+    On a 150% Windows display this yields ~1.5 so fonts match the crisp
+    system text instead of being rasterized small and stretched blurry.
+    """
+    try:
+        v = float(cfg.get("ui_scale", 0) or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v > 0:
+        return min(1.75, max(0.75, v))
+    dpi = screen_dpi()
+    return min(1.75, max(0.85, round(dpi / 96.0, 2)))
+
+
 def hex_rgb(h: str) -> tuple[int, int, int]:
     h = h.lstrip("#")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
