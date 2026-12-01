@@ -17,12 +17,35 @@ import tkinter as tk
 from . import VERSION, APP_NAME
 from . import config as cfgmod
 from .drive import DriveSnapshot
-from .smart import DriveMonitor, is_elevated, elevation_hint, SmartctlError, smartctl_path
+from .smart import (DriveMonitor, is_elevated, elevation_hint, SmartctlError,
+                    smartctl_path, install_smartmontools_windows)
 from .theme import Theme, pick_font_family, THEMES, THEME_ORDER
 from .updater import Updater, UpdateState, check_and_notify_startup, open_browser
 from .widgets import Toast
 
 from .ui import CardGridPage, DetailPage, SettingsPanel
+
+
+def enable_hidpi() -> None:
+    """Make Windows render at native DPI. MUST run before Tk() is created:
+    Tk latches the process DPI awareness when it initializes, and after
+    that point the OS keeps bitmap-stretching everything (the blurry/
+    pixelated look) no matter what we do later. Per-monitor v2 when
+    available, falling back to system-aware for older Windows.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        from ctypes import windll
+        try:
+            windll.shcore.SetProcessDpiAwareness(2)     # PER_MONITOR_AWARE
+        except OSError:
+            try:
+                windll.user32.SetProcessDPIAware()      # Vista fallback
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 class App:
@@ -44,9 +67,11 @@ class App:
         self._poll_after_id = None
         self._status_lbl = None
         self._autocheck_done = False
+        self._banner = None              # elevation / smartctl banner
 
         self._init_window()
         self._build_header()
+        self._build_banner()
         self._build_pages()
         self.updater = Updater(self)
         self.toasts = Toast(root)
@@ -102,18 +127,11 @@ class App:
                 self.root.wm_attributes("-zoomed", True)
         # remember window size on close
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        # HiDPI awareness on Windows
-        if sys.platform == "win32":
-            try:
-                from ctypes import windll
-                windll.shcore.SetProcessDpiAwareness(1)
-            except Exception:
-                pass
         # remember size on resize (debounced)
         self.root.bind("<Configure>", self._on_root_configure)
 
-    def _on_root_configure(self, e):
-        if e.widget is self.root and e.type == "22":  # Configure
+    def _on_root_configure(self, e=None):
+        if e is not None and e.widget is self.root and str(getattr(e, "type", "")) == "22":
             geo = f"{e.width}x{e.height}"
             if geo != self.cfg.get("geometry"):
                 self.cfg["geometry"] = geo
@@ -172,6 +190,114 @@ class App:
                                    self.check_updates_clicked)
         self._btn_update.configure(fg=t["accent"])
 
+    # ================================================================ banner
+    def _build_banner(self):
+        """Action banner under the header: missing smartctl (with install
+        button, Tiny11-friendly - no winget needed) or not-elevated hint
+        (with Restart as Administrator). Hidden when everything is fine."""
+        t = self.theme
+        self._banner = tk.Frame(self.root, bg=t["surface2"])
+        # contents built on demand in _update_banner
+
+    def _update_banner(self):
+        t = self.theme
+        b = self._banner
+        for w in b.winfo_children():
+            w.destroy()
+        demo = bool(self.cfg.get("demo_mode"))
+        missing = getattr(self.monitor, "smartctl_missing", False) and not demo
+
+        if missing:
+            msg = tk.Label(
+                b, text="smartmontools is not installed — DiskWise needs it "
+                        "to read drive health. ", bg=t["surface2"], fg=t["text"],
+                font=t.f_body)
+            msg.pack(side="left", padx=(t.pad_px(14), 4), pady=t.pad_px(6))
+            if sys.platform == "win32":
+                act = tk.Label(b, text="Install smartmontools", bg=t["accent"],
+                               fg=t["accent_text"], font=t.f_body_b,
+                               padx=t.pad_px(10), pady=t.pad_px(4), cursor="hand2")
+            else:
+                act = tk.Label(
+                    b, text="sudo apt install smartmontools", bg=t["accent"],
+                    fg=t["accent_text"], font=t.f_body_b,
+                    padx=t.pad_px(10), pady=t.pad_px(4), cursor="hand2")
+            act.pack(side="left", pady=t.pad_px(6))
+            if sys.platform == "win32":
+                act.bind("<Button-1>", lambda e=None: self._install_smartctl())
+            from .widgets import Tooltip
+            Tooltip(act, "Downloads and runs the official smartmontools "
+                         "installer (no winget needed)", t)
+            b.pack(fill="x", side="top")
+            return
+
+        if not self._elevated and not demo and sys.platform == "win32":
+            msg = tk.Label(
+                b, text="Not running as Administrator — most drives will not "
+                        "report SMART data. ", bg=t["surface2"], fg=t["text"],
+                font=t.f_body)
+            msg.pack(side="left", padx=(t.pad_px(14), 4), pady=t.pad_px(6))
+            act = tk.Label(b, text="Restart as Administrator", bg=t["accent"],
+                           fg=t["accent_text"], font=t.f_body_b,
+                           padx=t.pad_px(10), pady=t.pad_px(4), cursor="hand2")
+            act.pack(side="left", pady=t.pad_px(6))
+            act.bind("<Button-1>", lambda e=None: self._restart_elevated())
+            b.pack(fill="x", side="top")
+            return
+
+        b.pack_forget()
+
+    def _install_smartctl(self):
+        """Windows: download + silent-install smartmontools from the official
+        release. Works on Tiny11 (no winget dependency)."""
+        t = self.theme
+        btn = None
+        for w in self._banner.winfo_children():
+            if w.cget("text") == "Install smartmontools":
+                btn = w
+        if btn:
+            btn.configure(text="Installing…", cursor="watch")
+
+        def progress(msg):
+            if btn:
+                btn.configure(text=msg)
+
+        def work():
+            ok, msg = install_smartmontools_windows(progress=progress)
+            self.root.after(0, lambda: self._install_done(ok, msg))
+
+        threading.Thread(target=work, name="dw-sm-install", daemon=True).start()
+
+    def _install_done(self, ok: bool, msg: str):
+        if ok:
+            self.toast("smartmontools installed — scanning drives…", "ok")
+            # rescan now with the new smartctl
+            self.monitor._scan_at = 0.0
+            self.monitor.drives_meta = []
+            self.monitor.refresh_now()
+            self._update_banner()
+        else:
+            self.toast(msg, "bad", 6000)
+            self._update_banner()
+
+    def _restart_elevated(self):
+        """Windows UAC elevation: relaunch the current executable elevated."""
+        try:
+            import ctypes
+            params = " ".join(f'"{a}"' for a in sys.argv[1:])
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable if not hasattr(sys, "frozen")
+                else sys.executable,
+                (f'"{os.path.abspath(sys.argv[0])}" {params}').strip(),
+                None, 1)
+            if ret > 32:
+                self._on_close()   # exit the non-elevated instance
+                return
+        except Exception:
+            pass
+        self.toast("Elevation was cancelled - SMART data may be limited.",
+                   "warn", 5000)
+
     # ================================================================ pages
     def _build_pages(self):
         self.grid_page = CardGridPage(self.root, self)
@@ -193,15 +319,36 @@ class App:
         if hasattr(self, "toasts") and self.toasts:
             self.toasts.show(text, self.theme, kind, duration)
 
+    # ================================================================ hide/unhide
+    def hidden_ids(self) -> set:
+        return {str(x) for x in (self.cfg.get("hidden_ids") or [])}
+
+    def hide_drive(self, snap: DriveSnapshot):
+        ident = self.monitor.drive_identity(snap)
+        hidden = list(self.hidden_ids())
+        if ident not in hidden:
+            hidden.append(ident)
+        self.apply_settings({"hidden_ids": hidden}, restart_ui=False)
+        self.monitor.refresh_now()
+        self.toast(f"Hidden {snap.name} — undo in Settings → Hidden drives.",
+                   "info")
+
+    def unhide_drive(self, ident: str):
+        hidden = [h for h in self.hidden_ids() if h != ident]
+        self.apply_settings({"hidden_ids": hidden}, restart_ui=False)
+        self.monitor.refresh_now()
+
     # ================================================================ data flow
     def _on_data(self, snaps: list[DriveSnapshot], err: str | None):
-        """First data arrived (worker thread -> UI thread)."""
+        """Worker results arrived (worker thread -> UI thread)."""
         self.snapshots = snaps
         self.snap_by_key = {s.key: s for s in snaps}
         self.grid_page.refresh()
         if self.detail_page.key:
             self.detail_page.refresh()
+        self._update_banner()
         # header status line
+        n_hidden = len(self.hidden_ids())
         if err:
             self._status_lbl.configure(text=err, fg=self.theme["warn"])
         else:
@@ -213,9 +360,9 @@ class App:
                 parts.append(f"{n_warn} warning")
             if n_bad:
                 parts.append(f"{n_bad} failing")
+            if n_hidden:
+                parts.append(f"{n_hidden} hidden")
             txt = " · ".join(parts)
-            if not self._elevated and not self.cfg.get("demo_mode"):
-                txt += " · not elevated"
             self._status_lbl.configure(
                 text=txt, fg=self.theme["bad"] if n_bad else (
                     self.theme["warn"] if n_warn else self.theme["text_dim"]))
@@ -276,11 +423,13 @@ class App:
             w.destroy()
         self.theme = Theme(self.cfg)
         self._build_header_destroy_rebuild()
+        self._build_banner()
         self._build_pages()
         if self.detail_page.key:
             self.detail_page.show(self.detail_page.key)
         self.grid_page.rebuild()
         self._on_data(self.snapshots, self.monitor.last_error)
+        self._update_banner()
         if self.settings_win and self.settings_win.winfo_exists():
             self.settings_win.destroy()
             self.settings_win = None
@@ -365,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
         except SmartctlError as e:
             print(str(e))
             return 1
+    enable_hidpi()          # BEFORE Tk() - see docstring
     root = tk.Tk()
     if demo:
         os.environ.setdefault("DW_DEMO_PROFILE", "mixed")
