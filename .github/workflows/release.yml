@@ -29,7 +29,10 @@ jobs:
           - os: windows-latest
             platform: win64
             artifact: DiskWise-win64.zip
-          - os: ubuntu-latest
+          # build the Linux binary on the OLDEST supported runner so the
+          # glibc it links against runs on older distros too (glibc is
+          # forward-compatible: old build runs on new systems, not vice versa)
+          - os: ubuntu-22.04
             platform: linux64
             artifact: DiskWise-linux64.zip
     runs-on: ${{ matrix.os }}
@@ -85,7 +88,7 @@ jobs:
           chmod +x staging/DiskWise
           printf '#!/bin/sh\n# SMART data needs root; re-exec with sudo if not root\n[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"\ncd "$(dirname "$0")"\nexec ./DiskWise "$@"\n' > staging/diskwise.sh
           chmod +x staging/diskwise.sh
-          zip -r ${{ matrix.artifact }} staging/*
+          cd staging && zip -q ../${{ matrix.artifact }} DiskWise diskwise.sh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
