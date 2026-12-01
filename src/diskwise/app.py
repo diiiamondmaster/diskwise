@@ -49,7 +49,7 @@ class App:
         self._build_header()
         self._build_pages()
         self.updater = Updater(self)
-        self.toast = Toast(root)
+        self.toasts = Toast(root)
 
         # monitor callback runs on worker thread -> push to a queue that the
         # UI thread drains; calling root.after() from a worker is unsafe on
@@ -189,12 +189,9 @@ class App:
             return (f"{(c * 9 / 5 + 32):.0f}°F", c)
         return (f"{c:.0f}°C", c)
 
-    def toast(self, text: str, kind: str = "info"):
-        self.toast_obj(text, kind)
-
-    def toast_obj(self, text: str, kind: str = "info"):
-        if hasattr(self, "toast") and self.toast:
-            self.toast.show(text, self.theme, kind)
+    def toast(self, text: str, kind: str = "info", duration: int = 4200):
+        if hasattr(self, "toasts") and self.toasts:
+            self.toasts.show(text, self.theme, kind, duration)
 
     # ================================================================ data flow
     def _on_data(self, snaps: list[DriveSnapshot], err: str | None):

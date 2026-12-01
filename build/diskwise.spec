@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_submodules
 hiddenimports = collect_submodules("diskwise")
 
 a = Analysis(
-    ["../src/diskwise/__main__.py"],
+    ["entry.py"],
     pathex=["../src"],
     binaries=[],
     datas=[],
