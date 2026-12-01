@@ -1,12 +1,15 @@
 #!/bin/sh
 # Fake Windows smartctl for testing DiskWise's Windows code paths on Linux.
-# Emulates: --scan / --scan-open (both with and without -d auto), -a queries
-# on pd0 (ATA HDD), pd1 (NVMe), pd2 (USB bridge needing -d auto), and the
+# Emulates: --scan / --scan-open (including the '# ... open failed' comment
+# lines real smartctl prints for drives it cannot open), -a queries on
+# pd0 (ATA HDD), pd1 (NVMe), pd2 (USB bridge needing -d auto), and the
 # "Unable to detect device type" error when no -d is given for pd2.
 #
 # Env knobs:
-#   FAKE_NO_SCAN=1   -> --scan* return nothing (non-elevated Windows case)
-#   FAKE_NO_SMARTCTL=1 -> exit 127 for everything (not installed case)
+#   FAKE_NO_SCAN=1      -> scans return nothing (non-elevated Windows)
+#   FAKE_NO_SMARTCTL=1  -> exit 127 for everything (not installed case)
+#   FAKE_BUSY_PD2=1     -> pd2 exists but is BUSY: scan-open reports it as
+#                          an open-failed comment line (merge-logic test)
 
 if [ "$FAKE_NO_SMARTCTL" = "1" ]; then exit 127; fi
 
@@ -14,14 +17,27 @@ args="$*"
 
 # ---- scan -----------------------------------------------------------------
 case "$args" in
-  *--scan*)
+  *--scan-open*)
     if [ "$FAKE_NO_SCAN" = "1" ]; then
-      # non-elevated: --scan-open opens nothing
+      # non-elevated: nothing opens at all
       exit 0
     fi
     echo '/dev/pd0 -d ata # /dev/pd0, ATA device'
     echo '/dev/pd1 -d nvme # /dev/pd1, NVMe device'
-    echo '/dev/pd2 -d usbjmicron # /dev/pd2, ATA device (bridge)'
+    if [ "$FAKE_BUSY_PD2" = "1" ]; then
+      echo '# /dev/pd2 -d usbjmicron # /dev/pd2, ATA device open failed: Permission denied'
+    else
+      echo '/dev/pd2 -d usbjmicron # /dev/pd2, ATA device'
+    fi
+    exit 0
+    ;;
+  *--scan*)
+    if [ "$FAKE_NO_SCAN" = "1" ]; then
+      exit 0
+    fi
+    echo '/dev/pd0 -d ata # /dev/pd0, ATA device'
+    echo '/dev/pd1 -d nvme # /dev/pd1, NVMe device'
+    echo '/dev/pd2 -d usbjmicron # /dev/pd2, ATA device'
     exit 0
     ;;
 esac
@@ -75,6 +91,10 @@ OUT
     exit 0
     ;;
   *" pd2"*|*"pd2 "*|*pd2*)
+    if [ "$FAKE_BUSY_PD2" = "1" ]; then
+      echo "smartctl: open device: /dev/pd2 failed: Permission denied" >&2
+      exit 2
+    fi
     # USB bridge: plain query fails like real smartctl does, -d auto works
     case "$args" in
       *"-d auto"*|*"-d usbjmicron"*)

@@ -38,11 +38,19 @@ updater.
   blurry/pixelated), compact/comfortable/spacious density, °C/°F, poll
   interval, temperature thresholds, drive sort order.
 - **In-app updater** — the ⤓ Update button checks this repo's Releases,
-  downloads the new version and restarts DiskWise. No reinstall needed.
+  downloads the new version, **swaps the executable in place and
+  relaunches** (elevated, via one UAC prompt on Windows). No manual
+  reinstall, no browser.
 - **Windows-friendly** — if smartmontools is missing, DiskWise offers to
   install it straight from its official GitHub release (works on Tiny11
-  and other de-bloated Windows where winget is absent), plus one-click
-  *Restart as Administrator* (SMART needs elevation).
+  and other de-bloated Windows where winget is absent). DiskWise.exe
+  always starts with admin rights (built-in UAC manifest — SMART needs
+  them); running from source auto-relaunches elevated too.
+- **Thorough drive discovery** — merges `smartctl --scan` and
+  `--scan-open` results (including drives that report open failures,
+  which other tools silently drop), probes `pd0`–`pd31` on Windows, and
+  falls back to device-node globbing on Linux, with `-d auto` retries
+  for USB bridges.
 - **Demo mode** — run with `--demo` to see the UI with 8 fake drives
   (including a failing one) — great for trying themes without drives.
 
@@ -50,13 +58,11 @@ updater.
 
 ### Windows
 
-1. Install [Python 3.9+](https://www.python.org/downloads/) if you don't
-   have it (tick **Add python.exe to PATH**).
-2. Download **`DiskWise-win64.zip`** from
+1. Download **`DiskWise-win64.zip`** from
    [Releases](https://github.com/diiiamondmaster/diskwise/releases),
-   extract, run **`DiskWise.bat`** (it asks for admin — SMART data
-   needs it).
-3. If smartmontools is missing, DiskWise shows an **Install
+   extract, run **`DiskWise.exe`** (Windows asks for admin — that's the
+   UAC manifest; SMART data needs it).
+2. If smartmontools is missing, DiskWise shows an **Install
    smartmontools** button that downloads and silently installs it from
    the official smartmontools release — no winget needed (works on
    Tiny11). You can also install it manually:

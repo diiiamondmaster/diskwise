@@ -287,6 +287,47 @@ if _sh.which(FAKE) or os.access(FAKE, os.X_OK):
         check("win non-elevated scan falls back to glob",
               all(f["device"].startswith("/dev/") for f in found2), found2)
     del os.environ["FAKE_NO_SCAN"]
+
+    # busy drive: scan-open prints pd2 as an open-failed comment line,
+    # plain --scan lists it normally - the merged result must keep it
+    # (this was the "some of my drives are not showing up" bug)
+    os.environ["FAKE_BUSY_PD2"] = "1"
+    found3 = smart2.scan_drives(None)
+    check("win busy drive still listed", len(found3) == 3, found3)
+    pd2 = [f for f in found3 if f["device"].endswith("pd2")]
+    check("win busy drive kept", len(pd2) == 1, found3)
+    check("win busy drive keeps directive",
+          pd2 and pd2[0]["directive"] == "usbjmicron", pd2)
+    # its query fails with permission denied -> card shows the error,
+    # it does NOT vanish from the dashboard
+    s = smart2.query_drive(pd2[0]["device"], "pd2", "ata",
+                           pd2[0]["directive"])
+    check("win busy drive query errors visibly", bool(s.error), s.error)
+    del os.environ["FAKE_BUSY_PD2"]
+
+    # updater: zip validation rejects corrupt/missing-exe zips
+    print("== updater zip validation ==")
+    import zipfile as _zf
+    import tempfile as _tf
+    from diskwise import updater as upmod
+    with _tf.TemporaryDirectory() as td:
+        badzip = Path(td) / "bad.zip"
+        badzip.write_bytes(b"not a zip at all")
+        okzip = Path(td) / "ok.zip"
+        with _zf.ZipFile(okzip, "w") as zf:
+            zf.writestr("DiskWise.exe", b"MZ" + b"\0" * 64)
+        good = upmod._extract_new_exe(str(okzip), Path(td))
+        bad = upmod._extract_new_exe(str(badzip), Path(td))
+        check("updater extracts exe", good is not None and good.name == "DiskWise.exe", good)
+        check("updater rejects corrupt zip", bad is None, bad)
+    check("updater version compare", upmod.is_newer("v1.2.0", "1.1.0"))
+    check("updater version not newer", not upmod.is_newer("v1.1.0", "1.1.0"))
+    check("updater asset pick win", upmod.pick_asset(
+        {"assets": [{"name": "DiskWise-win64.zip"},
+                    {"name": "DiskWise-linux64.zip"}]})["name"]
+        == ("DiskWise-win64.zip" if sys.platform == "win32"
+            else "DiskWise-linux64.zip"))
+
     del os.environ["DW_SMARTCTL"]
     print(f"PASSED {PASS}  FAILED {FAIL}")
 else:

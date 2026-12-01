@@ -187,18 +187,30 @@ def _run(cmd: list[str], timeout: float = 20) -> subprocess.CompletedProcess:
 
 
 def _parse_scan_line(line: str) -> dict | None:
-    """One line of `smartctl --scan` output -> meta dict (or None).
+    """One line of `smartctl --scan[-open]` output -> meta dict (or None).
 
     Format:  '/dev/sda -d sat # /dev/sda, SATA device'
-             'pd0 -d nvme # pd0, NVMe device'        (Windows style)
+             'pd0 -d nvme # pd0, NVMe device'                (Windows)
+             '# /dev/sdb -d ata # /dev/sdb, ATA device open failed: ...'
+             ^ comment lines from --scan-open list REAL drives whose open
+             failed (busy, permissions); parse them too so those drives
+             are not silently dropped from the dashboard.
     """
     line = line.strip()
-    if not line or line.startswith("#"):
+    if not line:
         return None
+    if line.startswith("#"):
+        line = line[1:].strip()
     parts = line.split()
     if len(parts) < 2:
         return None
     dev = parts[0]
+    if not dev.startswith("/") and not dev.startswith("pd") \
+            and not dev.startswith("sd") and not dev.startswith("nvme") \
+            and not dev.startswith("hd") and not dev.startswith("csmi") \
+            and not dev.startswith("tw") and not dev.startswith("st") \
+            and not dev.startswith("sg"):
+        return None
     directive = ""
     if len(parts) >= 3 and parts[1] == "-d":
         directive = parts[2].strip(",")
@@ -217,42 +229,54 @@ def _parse_scan_line(line: str) -> dict | None:
 def scan_drives(cfg: dict | None = None) -> list[dict]:
     """Return [{'device','name','interface','directive'}, ...].
 
-    Uses `smartctl --scan-open` when possible (reports NVMe properly),
-    falls back to `--scan`, then to Windows pd0..pd31 probing, then to
-    globbing common Linux device nodes. Raises SmartctlError (missing=True)
-    if smartctl is not installed at all.
+    Runs BOTH `--scan-open` and `--scan` and merges the results. This is
+    deliberate: `--scan-open` prints drives that failed to open as
+    comment lines ('# /dev/sdb -d ata # ... open failed: ...') - those
+    are real drives (e.g. busy or permission-blocked) and we want them,
+    but a scan-open that returns only failures must not stop us from
+    also collecting the full plain-scan list. Deduplication is by
+    device name; scan-open's directives win because they come from a
+    real open (more specific than scan's guess).
+    Raises SmartctlError (missing=True) if smartctl is not installed.
     """
     exe = smartctl_path(cfg)
     out: list[dict] = []
-    seen: set[str] = set()
+    by_dev: dict[str, dict] = {}
     for flag in ("--scan-open", "--scan"):
         try:
-            p = _run([exe, flag, "-d", "auto"], timeout=20)
+            p = _run([exe, flag], timeout=20)
         except (subprocess.TimeoutExpired, OSError):
             continue
-        for line in p.stdout.splitlines():
+        text = (p.stdout or "") + (p.stderr or "")
+        for line in text.splitlines():
             meta = _parse_scan_line(line)
-            if meta and meta["device"] not in seen:
-                seen.add(meta["device"])
+            if not meta:
+                continue
+            dev = meta["device"]
+            if dev not in by_dev:
+                by_dev[dev] = meta
                 out.append(meta)
-        if out:
-            return out
+            elif flag == "--scan-open" and meta.get("directive"):
+                # scan-open opened it for real: trust its directive
+                by_dev[dev]["directive"] = meta["directive"]
     # Windows fallback: probe physical-drive handles pd0..pd31 directly.
-    # --scan-open needs admin rights to open handles; without elevation it
-    # prints nothing, and older smartmontools did not list pd devices.
+    # Without elevation smartctl often cannot open anything, and older
+    # smartmontools did not list pd devices in scans at all.
     if sys.platform == "win32":
         for i in range(32):
+            pdev = f"pd{i}"
+            if any(m["device"].endswith(pdev) or pdev in m["device"]
+                   for m in out):
+                continue
             try:
-                p = _run([exe, "-i", "-d", "auto", f"pd{i}"], timeout=8)
+                p = _run([exe, "-i", "-d", "auto", pdev], timeout=8)
             except (subprocess.TimeoutExpired, OSError):
                 break
-            text = p.stdout.lower()
+            text = (p.stdout or "").lower()
             if ("device model" in text or '"model_name"' in text
                     or "model number" in text or "nvme" in text):
-                if f"pd{i}" not in seen:
-                    seen.add(f"pd{i}")
-                    out.append({"device": f"pd{i}", "directive": "",
-                                "name": f"PhysicalDrive{i}", "interface": "ata"})
+                out.append({"device": pdev, "directive": "",
+                            "name": f"PhysicalDrive{i}", "interface": "ata"})
     # Linux last resort: look for well-known device nodes directly
     if sys.platform != "win32" and not out:
         import glob as _g

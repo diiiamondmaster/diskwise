@@ -68,14 +68,12 @@ jobs:
           $staging = "staging"
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item build/dist/DiskWise.exe $staging/
+          # DiskWise.exe itself now carries a requireAdministrator manifest,
+          # so launching it always triggers UAC - the .bat is just a friendly
+          # shortcut that avoids the "unknown app" SmartScreen double-click.
           @'
           @echo off
-          rem Auto-elevate: SMART data needs admin rights
-          net session >nul 2>&1
-          if %errorlevel% neq 0 (
-              powershell -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-              exit /b
-          )
+          rem DiskWise launcher. The exe requests admin itself (UAC prompt).
           cd /d "%~dp0"
           start "" DiskWise.exe
           '@ | Set-Content "$staging/DiskWise.bat" -Encoding ASCII

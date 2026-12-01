@@ -16,19 +16,34 @@ in a banner at the top of the window:
    After installing, click ↻ Refresh; if the banner persists, restart
    DiskWise so the updated PATH is picked up.
 2. **Not elevated.** SMART passthrough needs an admin handle on Windows.
-   If you launched `DiskWise.exe` directly (not via `DiskWise.bat`),
-   you'll see a banner with **Restart as Administrator** — click it and
-   accept the UAC prompt. The packaged `DiskWise.bat` requests elevation
-   automatically.
+   Since v1.2.0 `DiskWise.exe` carries a `requireAdministrator` manifest,
+   so Windows asks for admin at launch and the app always starts
+   elevated. If you run from source (`python -m diskwise`), DiskWise
+   relaunches itself elevated automatically; if you decline the UAC
+   prompt, a banner with **Restart as Administrator** stays available.
 3. **USB / bridge drives.** Drives behind some USB enclosures don't
    answer plain queries (`Unable to detect device type`). DiskWise
    carries each drive's `-d` directive from the scan and retries with
    `-d auto`; if a specific bridge still fails, that enclosure does not
    pass SMART commands at all — try a different port/enclosure.
 
-DiskWise also probes `pd0`…`pd31` directly as a fallback when
-`smartctl --scan-open` returns nothing (which is exactly what happens
-when the process is not elevated).
+For discovery, DiskWise merges the results of `smartctl --scan` and
+`smartctl --scan-open` — including drives the latter reports as
+"open failed" (busy or permission-blocked, which plain tools silently
+drop) — and also probes `pd0`…`pd31` directly on Windows. A drive whose
+query fails still gets a card with the error shown; it never silently
+vanishes.
+
+## Updating DiskWise
+
+Click **⤓ Update** in the header. If a newer release exists, clicking
+again downloads it and installs **in place**: DiskWise exits, a helper
+swaps in the new `DiskWise.exe`, and the new version relaunches (the
+helper runs elevated on Windows, so the swap works even in
+Program-Files-style locations — one UAC prompt). The download is
+verified as a valid zip containing `DiskWise.exe` before anything is
+replaced. If you'd rather install by hand, grab the zip from the
+[Releases](https://github.com/diiiamondmaster/diskwise/releases) page.
 
 ## "smartctl not found"
 

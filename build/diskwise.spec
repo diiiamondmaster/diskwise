@@ -10,6 +10,10 @@ a = Analysis(
     pathex=["../src"],
     binaries=[],
     datas=[],
+    # UAC manifest: requireAdministrator (SMART needs an elevated
+    # handle) + per-monitor DPI awareness, baked into the exe so
+    # DiskWise.exe itself triggers UAC - no launcher .bat needed.
+    manifest="diskwise.manifest",
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],

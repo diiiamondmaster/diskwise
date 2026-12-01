@@ -23,7 +23,7 @@ class RingGauge(tk.Canvas):
         self.color = color or theme.p["ok"]
         self.thickness = thickness
         super().__init__(master, bg=theme["surface"], highlightthickness=0, bd=0, **kw)
-        self._anim_job = None
+        self._anim_jobs = []
         self._drawn = None
         self.bind("<Configure>", lambda e=None: self._animate_to(self.score))
         self._animate_to(score)
@@ -36,9 +36,12 @@ class RingGauge(tk.Canvas):
 
     # ------------------------------------------------------------------ draw
     def _animate_to(self, target: float, current: float | None = None):
-        if self._anim_job:
-            self.after_cancel(self._anim_job)
-            self._anim_job = None
+        for job in self._anim_jobs:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._anim_jobs = []
         start = current if current is not None else self._drawn if self._drawn is not None else target
         self._drawn = self._drawn if self._drawn is not None else target
         steps = 12
@@ -46,9 +49,25 @@ class RingGauge(tk.Canvas):
             t = i / steps
             v = start + (target - start) * (1 - (1 - t) ** 3)   # ease-out
             delay = int(i * 12)
-            self._anim_job = self.after(delay, lambda v=v: self._draw(v))
-        self._anim_job = self.after(int(steps * 12) + 15,
-                                    lambda _e=None: self._draw(target))
+            self._anim_jobs.append(self.after(delay, lambda v=v: self._draw_safe(v)))
+        self._anim_jobs.append(self.after(int(steps * 12) + 15,
+                                          lambda _e=None: self._draw_safe(target)))
+
+    def _draw_safe(self, value: float):
+        """Draw, tolerating the widget having been destroyed meanwhile."""
+        try:
+            self._draw(value)
+        except tk.TclError:
+            pass
+
+    def destroy(self):
+        for job in self._anim_jobs:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._anim_jobs = []
+        super().destroy()
 
     def _draw(self, value: float):
         self._drawn = value
@@ -174,11 +193,16 @@ class Tooltip:
     def _show(self):
         if self._tip or not self.text_fn:
             return
-        txt = self.text_fn() if callable(self.text_fn) else str(self.text_fn)
-        if not txt:
-            return
-        x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 8
+        try:
+            if not self.widget.winfo_exists():
+                return
+            txt = self.text_fn() if callable(self.text_fn) else str(self.text_fn)
+            if not txt:
+                return
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 8
+        except tk.TclError:
+            return   # the widget died between scheduling and showing
         t = tk.Toplevel(self.widget)
         t.wm_overrideredirect(True)
         try:
@@ -196,7 +220,10 @@ class Tooltip:
     def _hide(self, _e=None):
         self._cancel()
         if self._tip:
-            self._tip.destroy()
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
             self._tip = None
 
 

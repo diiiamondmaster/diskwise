@@ -75,8 +75,17 @@ class DriveCard(tk.Frame):
         hide = tk.Label(head, text="⨯", bg=t["surface"], fg=t["text_dim"],
                         font=t.f_small, cursor="hand2", padx=4)
         hide.grid(row=0, column=3, sticky="e")
-        hide.bind("<Button-1>",
-                  lambda e=None: self.app.hide_drive(self.snap))
+
+        def _hide_click(e=None):
+            # ignore synthetic/no-position events: during rapid reflows a
+            # stale <Button-1> can land on the ⨯ the instant a card is
+            # re-created, re-hiding a drive the user just unhid
+            if e is not None and getattr(e, "x", -1) == -1 \
+                    and getattr(e, "y", -1) == -1:
+                return
+            self.app.hide_drive(self.snap)
+
+        hide.bind("<Button-1>", _hide_click)
         hide.bind("<Enter>", lambda e=None: hide.configure(fg=t["warn"]))
         hide.bind("<Leave>", lambda e=None: hide.configure(fg=t["text_dim"]))
         Tooltip(hide, "Hide this drive from the dashboard (undo in "
@@ -214,7 +223,13 @@ class DriveCard(tk.Frame):
 
     def refresh(self, snap: DriveSnapshot):
         self.snap = snap
-        self._fill(snap)
+        try:
+            self._fill(snap)
+        except tk.TclError:
+            # the card was destroyed mid-update by a concurrent reflow
+            # (e.g. a USB drive vanished and the grid re-laid out) -
+            # nothing left to update, let the reflow own the widget
+            pass
 
 
 # ============================================================ card grid page
@@ -251,6 +266,7 @@ class CardGridPage(tk.Frame):
         self.inner.bind("<Configure>", self._relayout, add="+")
         self.bind("<Configure>", self._relayout, add="+")
         self.cards: dict[str, DriveCard] = {}
+        self._empty_built = False
         self._card_width = CARD_TARGET_W * self.theme.scale
 
     # ---------------- wheel
@@ -288,13 +304,21 @@ class CardGridPage(tk.Frame):
             cols -= 1
             cw = int(avail / cols)
         cw = max(int(minw), min(int(maxw), cw))
-        # skip identical relayouts (same cols + card width + drive set)
+        # skip identical relayouts (same cols + card width + drive set);
+        # never skip when we went from cards -> no cards: the empty state
+        # still needs to be built (and stale widgets torn down)
         if (not force and getattr(self, "_cols", None) == cols
                 and getattr(self, "_cw", None) == cw
-                and set(self.cards.keys()) == set(self.app.snap_by_key.keys())):
+                and set(self.cards.keys()) == set(self.app.snap_by_key.keys())
+                and (self.cards or not getattr(self, "_empty_built", False))):
             return
         self._cols = cols
         self._cw = cw
+        # clear any previous empty state before rebuilding
+        self._empty_built = False
+        for w in list(self.inner.winfo_children()):
+            if not isinstance(w, DriveCard):
+                w.destroy()
         for c in list(self.cards.values()):
             c.destroy()
         self.cards.clear()
@@ -321,6 +345,7 @@ class CardGridPage(tk.Frame):
         # empty state
         if not order:
             self._empty_state()
+            self._empty_built = True
 
     def _sorted(self, snaps: list[DriveSnapshot]) -> list[DriveSnapshot]:
         mode = self.app.cfg.get("sort_drives", "model")
@@ -356,22 +381,38 @@ class CardGridPage(tk.Frame):
         f.grid(row=0, column=0, sticky="ew", pady=60)
         msg = "No drives detected"
         sub = self.app.monitor.last_error or ""
+        n_hidden = len(self.app.hidden_ids()) if hasattr(self.app, "hidden_ids") else 0
+        if n_hidden and not sub:
+            sub = (f"{n_hidden} drive{'s' if n_hidden != 1 else ''} hidden — "
+                   "unhide them in Settings.")
         icon = "○  "
         tk.Label(f, text=icon + msg, bg=t["bg"], fg=t["text"],
                  font=t.f_h1).pack(pady=(0, 6))
         tk.Label(f, text=sub or "Check that smartmontools is installed.",
                  bg=t["bg"], fg=t["text_dim"], font=t.f_body,
                  wraplength=420, justify="center").pack()
-        b = tk.Button(f, text="Retry scan", command=self.app.refresh_now,
+        btns = tk.Frame(f, bg=t["bg"])
+        btns.pack(pady=12)
+        b = tk.Button(btns, text="Retry scan", command=self.app.refresh_now,
                       bg=t["surface2"], fg=t["text"], relief="flat",
                       activebackground=t["surface"], activeforeground=t["accent"],
                       font=t.f_body_b, padx=14, pady=6, cursor="hand2",
                       bd=0)
-        b.pack(pady=12)
+        b.pack(side="left", padx=4)
+        if sub and "hidden" in sub:
+            u = tk.Button(btns, text="Settings…", command=self.app.open_settings,
+                          bg=t["surface2"], fg=t["text"], relief="flat",
+                          activebackground=t["surface"],
+                          activeforeground=t["accent"],
+                          font=t.f_body_b, padx=14, pady=6, cursor="hand2",
+                          bd=0)
+            u.pack(side="left", padx=4)
 
     # ---------------- data
     def refresh(self):
-        # called after every poll: rebuild cards (cheap) or update in place
+        # called after every poll: update cards in place, destroy stale
+        # ones, and reflow when the drive SET changed (including to/from
+        # empty - the empty state must appear when the last card goes)
         for key, card in list(self.cards.items()):
             snap = self.app.snap_by_key.get(key)
             if snap is None:
@@ -381,6 +422,9 @@ class CardGridPage(tk.Frame):
                 card.refresh(snap)
         if set(self.cards.keys()) != set(self.app.snap_by_key.keys()):
             self._reflow(self.canvas.winfo_width() or 800)
+        elif not self.cards and not self._empty_built:
+            # every card vanished between two identical-set reflows
+            self._reflow(self.canvas.winfo_width() or 800, force=True)
 
     def rebuild(self):
         self._reflow(self.canvas.winfo_width() or 800, force=True)

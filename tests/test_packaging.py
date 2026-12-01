@@ -55,7 +55,12 @@ check("win zip has exe+bat", "Copy-Item build/dist/DiskWise.exe" in wf
       and "DiskWise.bat" in wf)
 check("linux zip has binary+sh", "cp build/dist/DiskWise staging/" in wf
       and "diskwise.sh" in wf)
-check("win bat auto-elevates", "Verb RunAs" in wf)
+spec = (ROOT / "build/diskwise.spec").read_text()
+check("exe manifest requires admin", 'manifest="diskwise.manifest"' in spec
+      and (ROOT / "build/diskwise.manifest").exists()
+      and "requireAdministrator" in (ROOT / "build/diskwise.manifest").read_text())
+check("manifest has dpi awareness", "PerMonitorV2" in
+      (ROOT / "build/diskwise.manifest").read_text())
 check("linux sh re-execs sudo", "exec sudo -E" in wf)
 check("release attaches both zips", "DiskWise-win64.zip" in wf
       and "DiskWise-linux64.zip" in wf)

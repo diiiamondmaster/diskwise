@@ -13,3 +13,6 @@ config.json
 # test/shots output
 shots/
 /tmp/
+
+# PyInstaller working dirs (spec file itself IS tracked)
+build/build/

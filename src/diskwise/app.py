@@ -48,6 +48,32 @@ def enable_hidpi() -> None:
         pass
 
 
+def ensure_elevated(argv: list[str]) -> bool:
+    """Windows: if not elevated, relaunch ourselves via UAC and exit.
+
+    The PyInstaller exe carries a requireAdministrator manifest, so this
+    only matters for source-mode runs (python -m diskwise) and as a
+    safety net. Returns True if an elevated copy was launched (caller
+    should exit); False if we are already elevated or the user declined
+    (then the app keeps running with the elevation banner visible).
+    """
+    if sys.platform != "win32" or is_elevated():
+        return False
+    try:
+        import ctypes
+        if hasattr(sys, "frozen"):
+            exe, params = sys.executable, " ".join(f'"{a}"' for a in argv)
+        else:
+            exe = sys.executable
+            # run the module tree we came from
+            params = (f'-m diskwise ' + " ".join(f'"{a}"' for a in argv)).strip()
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, params, None, 1)
+        return ret > 32
+    except Exception:
+        return False
+
+
 class App:
     def __init__(self, root: tk.Tk, cfg: dict | None = None, demo: bool = False):
         self.root = root
@@ -242,6 +268,8 @@ class App:
                            padx=t.pad_px(10), pady=t.pad_px(4), cursor="hand2")
             act.pack(side="left", pady=t.pad_px(6))
             act.bind("<Button-1>", lambda e=None: self._restart_elevated())
+            from .widgets import Tooltip
+            Tooltip(act, "Relaunch DiskWise with admin rights via UAC", t)
             b.pack(fill="x", side="top")
             return
 
@@ -282,19 +310,10 @@ class App:
 
     def _restart_elevated(self):
         """Windows UAC elevation: relaunch the current executable elevated."""
-        try:
-            import ctypes
-            params = " ".join(f'"{a}"' for a in sys.argv[1:])
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable if not hasattr(sys, "frozen")
-                else sys.executable,
-                (f'"{os.path.abspath(sys.argv[0])}" {params}').strip(),
-                None, 1)
-            if ret > 32:
-                self._on_close()   # exit the non-elevated instance
-                return
-        except Exception:
-            pass
+        argv = list(sys.argv[1:])
+        if ensure_elevated(argv):
+            self._on_close()   # exit the non-elevated instance
+            return
         self.toast("Elevation was cancelled - SMART data may be limited.",
                    "warn", 5000)
 
@@ -344,8 +363,13 @@ class App:
         self.snapshots = snaps
         self.snap_by_key = {s.key: s for s in snaps}
         self.grid_page.refresh()
+        # detail page: only refresh if its drive still exists; if the
+        # drive vanished (unplugged / hidden), fall back to the grid
         if self.detail_page.key:
-            self.detail_page.refresh()
+            if self.detail_page.key in self.snap_by_key:
+                self.detail_page.refresh()
+            else:
+                self.show_grid()
         self._update_banner()
         # header status line
         n_hidden = len(self.hidden_ids())
@@ -441,9 +465,13 @@ class App:
     # ================================================================ updates
     def check_updates_clicked(self):
         up = self.updater
-        if up.state in (UpdateState.DOWNLOADING, UpdateState.READY):
-            if up.state == UpdateState.READY:
-                self._confirm_apply()
+        if up.state == UpdateState.READY:
+            self._confirm_apply()
+            return
+        if up.state == UpdateState.DOWNLOADING:
+            return
+        if up.state == UpdateState.AVAILABLE:
+            self._confirm_apply()      # second click starts the download
             return
         self._btn_update.configure(text="⤓ Checking…")
 
@@ -452,6 +480,8 @@ class App:
             if state == UpdateState.UPTODATE:
                 self._btn_update.configure(text="⤓ Up to date", fg=t["ok"])
                 self.toast(f"You're on the latest version ({VERSION}).", "ok")
+                self._btn_update.after(4000, lambda: self._btn_update.configure(
+                    text="⤓ Update", fg=self.theme["accent"]))
             elif state == UpdateState.AVAILABLE:
                 self._btn_update.configure(
                     text=f"⤓ Install {payload.get('tag_name')}", fg=t["accent"])
@@ -462,8 +492,6 @@ class App:
             elif state == UpdateState.ERROR:
                 self._btn_update.configure(text="⤓ Update", fg=t["text"])
                 self.toast(f"Update check failed: {payload}", "bad")
-            self._btn_update.after(4000, lambda: self._btn_update.configure(
-                text="⤓ Update", fg=self.theme["accent"]))
 
         up.check(on_done=done)
 
@@ -477,11 +505,19 @@ class App:
         def on_dl_done(ok, result):
             if not ok:
                 self._btn_update.configure(text="⤓ Update")
-                self.toast(f"Download failed: {result}", "bad")
+                self.toast(f"Download failed: {result}", "bad", 6000)
                 return
             self._btn_update.configure(text="⤓ Restarting…")
-            # give the user a beat to see it, then swap+restart
+            # give the user a beat to see it, then swap files & relaunch
             self.root.after(800, up.apply_and_restart)
+            # if apply_and_restart returns (helper failed to start),
+            # restore the button so the user can retry / use the browser
+            def _maybe_restore():
+                if up.state == UpdateState.READY:   # apply did not exit
+                    self._btn_update.configure(text="⤓ Update")
+                    self.toast("Could not start the updater helper - opening "
+                               "the releases page instead.", "warn", 6000)
+            self.root.after(4000, _maybe_restore)
 
         self._btn_update.configure(text="⤓ Downloading…")
         up.download(on_progress=on_dl_progress, on_done=on_dl_done)
@@ -515,6 +551,10 @@ def main(argv: list[str] | None = None) -> int:
             print(str(e))
             return 1
     enable_hidpi()          # BEFORE Tk() - see docstring
+    # Always-admin: if we somehow started unelevated on Windows, relaunch
+    # elevated now (UAC prompt) instead of running without SMART access.
+    if not demo and ensure_elevated(argv):
+        return 0            # elevated copy took over; exit this instance
     root = tk.Tk()
     if demo:
         os.environ.setdefault("DW_DEMO_PROFILE", "mixed")
