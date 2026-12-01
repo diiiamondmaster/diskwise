@@ -157,9 +157,9 @@ class App:
                          font=t.f_body, padx=t.pad_px(11), pady=t.pad_px(6),
                          cursor="hand2")
             b.pack(side="left", padx=(6, 0))
-            b.bind("<Button-1>", lambda e: cmd())
-            b.bind("<Enter>", lambda e: b.configure(bg=t["surface"], fg=t["accent"]))
-            b.bind("<Leave>", lambda e: b.configure(bg=t["surface2"], fg=t["text"]))
+            b.bind("<Button-1>", lambda e=None: cmd())
+            b.bind("<Enter>", lambda e=None: b.configure(bg=t["surface"], fg=t["accent"]))
+            b.bind("<Leave>", lambda e=None: b.configure(bg=t["surface2"], fg=t["text"]))
             from .widgets import Tooltip
             Tooltip(b, tip, t)
             return b

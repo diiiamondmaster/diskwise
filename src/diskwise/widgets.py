@@ -25,7 +25,7 @@ class RingGauge(tk.Canvas):
         super().__init__(master, bg=theme["surface"], highlightthickness=0, bd=0, **kw)
         self._anim_job = None
         self._drawn = None
-        self.bind("<Configure>", lambda e: self._animate_to(self.score))
+        self.bind("<Configure>", lambda e=None: self._animate_to(self.score))
         self._animate_to(score)
 
     def set_score(self, score: int, color: str = ""):
@@ -48,7 +48,7 @@ class RingGauge(tk.Canvas):
             delay = int(i * 12)
             self._anim_job = self.after(delay, lambda v=v: self._draw(v))
         self._anim_job = self.after(int(steps * 12) + 15,
-                                    lambda: self._draw(target))
+                                    lambda _e=None: self._draw(target))
 
     def _draw(self, value: float):
         self._drawn = value
@@ -95,7 +95,7 @@ class Sparkline(tk.Canvas):
         self.height_scale = height_scale
         self._last_geom = None
         super().__init__(master, bg=theme["surface"], highlightthickness=0, bd=0, **kw)
-        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Configure>", lambda e=None: self.draw())
         self.draw()
 
     def set_data(self, data: list[float], color: str = ""):

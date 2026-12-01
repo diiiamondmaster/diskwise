@@ -46,7 +46,7 @@ class DriveCard(tk.Frame):
             highlightbackground=self.theme["border"], highlightthickness=1)
         self._build()
         self._fill(snap)
-        self.bind("<Button-1>", lambda e: self.app.open_detail(self.snap.key))
+        self.bind("<Button-1>", lambda e=None: self.app.open_detail(self.snap.key))
         self._cursor_hand()
 
     def _cursor_hand(self):
@@ -208,10 +208,10 @@ class CardGridPage(tk.Frame):
                                               anchor="nw")
         self.inner.bind(
             "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+            lambda e=None: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind(
             "<Configure>",
-            lambda e: self.canvas.itemconfigure(self._win, width=e.width))
+            lambda e=None: self.canvas.itemconfigure(self._win, width=e.width))
         # wheel scrolling: bind to this canvas + all children at runtime
         self._bind_wheel(self.canvas)
         self.inner.bind("<Configure>", self._relayout, add="+")
@@ -356,7 +356,7 @@ class DetailPage(tk.Frame):
                         fg=self.theme["accent"], font=self.theme.f_body_b,
                         cursor="hand2")
         back.grid(row=0, column=0, sticky="w")
-        back.bind("<Button-1>", lambda e: self.app.show_grid())
+        back.bind("<Button-1>", lambda e=None: self.app.show_grid())
         self.title = tk.Label(head, text="", bg=self.theme["bg"],
                               fg=self.theme["text"], font=self.theme.f_h1)
         self.title.grid(row=0, column=1, sticky="w", padx=12)
@@ -371,9 +371,9 @@ class DetailPage(tk.Frame):
         self.scroll.grid(row=1, column=1, sticky="ns")
         self.inner = tk.Frame(self.canvas, bg=self.theme["bg"])
         self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(
+        self.inner.bind("<Configure>", lambda e=None: self.canvas.configure(
             scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(
+        self.canvas.bind("<Configure>", lambda e=None: self.canvas.itemconfigure(
             self._win, width=e.width))
         self._bind_wheel(self.canvas)
         self._body: tk.Frame | None = None
