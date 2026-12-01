@@ -3,6 +3,7 @@
 Run:  python3 tests/test_engine.py     (from repo root; adds src/ to path)
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -204,7 +205,84 @@ check("demo failing drive", s2.overall_health == "failing", s2.overall_health)
 # deterministic: same inputs -> same output
 s3 = smart.demo_snapshot(metas[0], 0, 1)
 check("demo deterministic", s.temperature == s3.temperature)
+# stable serial across runs (so hidden demo drives stay hidden)
+sa = smart.demo_snapshot(metas[5], 5, 1)
+sb = smart.demo_snapshot(metas[5], 5, 77)
+check("demo serial stable", sa.serial == sb.serial, (sa.serial, sb.serial))
+check("demo meta has directive", "directive" in metas[0])
+
+print("== problems() plain-English ==")
+p = s2.problems(45, 55)
+check("failing drive has problems", len(p) >= 1, p)
+check("self-test headline", any("FAILED" in h for h, _ in p),
+      [h for h, _ in p])
+check("reallocated explained", any("reallocated" in h.lower() for h, _ in p))
+check("explanations nonempty", all(len(d) > 20 for _, d in p))
+# healthy demo drive: no problems
+ph = smart.demo_snapshot(metas[6], 6, 1).problems(45, 55)
+check("healthy drive clean", ph == [], ph)
+# hot drive gets a temp problem
+hot = smart.demo_snapshot(metas[0], 0, 1)
+hot.temperature = 57.0
+check("hot drive flagged", any("Hot" in h for h, _ in hot.problems(45, 55)))
 
 print()
 print(f"PASSED {PASS}  FAILED {FAIL}")
+
+# ==================================================================== windows
+# End-to-end test of the Windows scan/query code paths using a fake
+# smartctl that emulates Windows device naming (pd0, pd1, pd2), the
+# usbjmicron directive, and the "Unable to detect device type" error that
+# triggers the -d auto retry. Skipped when the fixture is not runnable.
+import shutil as _sh
+
+FAKE = str(Path(__file__).parent / "fake_win_smartctl.sh")
+if _sh.which(FAKE) or os.access(FAKE, os.X_OK):
+    os.environ["DW_SMARTCTL"] = FAKE
+    # re-import fresh (module caches the path)
+    import importlib
+    smart2 = importlib.reload(smart)
+    print("== windows paths (fake smartctl) ==")
+    found = smart2.scan_drives(None)
+    check("win scan finds 3", len(found) == 3, found)
+    check("win scan carries directive",
+          found[2]["directive"] == "usbjmicron", found[2])
+    check("win nvme interface", found[1]["interface"] == "nvme")
+
+    s = smart2.query_drive(found[0]["device"], "pd0",
+                           found[0]["interface"], found[0]["directive"])
+    check("win pd0 ATA model", s.model.startswith("ST4000"), s.model)
+    check("win pd0 temp", s.temperature == 34, s.temperature)
+    check("win pd0 healthy", s.overall_health == "healthy", s.overall_health)
+
+    s = smart2.query_drive(found[1]["device"], "pd1",
+                           found[1]["interface"], found[1]["directive"])
+    check("win pd1 NVMe", s.is_nvme())
+    check("win pd1 wear", s.nvme_health.get("percentage_used") == 9)
+
+    s = smart2.query_drive(found[2]["device"], "pd2",
+                           found[2]["interface"], found[2]["directive"])
+    check("win pd2 resolves via directive", s.model.startswith("WDC"),
+          s.model)
+    check("win pd2 failing (attr5<thresh)", s.overall_health == "failing",
+          (s.overall_health, s.health_score))
+    probs = s.problems()
+    check("win pd2 problems listed", len(probs) >= 2, probs)
+    check("win pd2 reallocated explained",
+          any("reallocated" in h.lower() for h, _ in probs))
+
+    # plain query without directive fails -> retry path with -d auto
+    s = smart2.query_drive("pd2", "pd2", "ata", "")
+    check("win pd2 -d auto retry works", s.model.startswith("WDC"), s.model)
+
+    # non-elevated: scan returns nothing at all
+    os.environ["FAKE_NO_SCAN"] = "1"
+    found2 = smart2.scan_drives(None)
+    check("win non-elevated scan empty", found2 == [], found2)
+    del os.environ["FAKE_NO_SCAN"]
+    del os.environ["DW_SMARTCTL"]
+    print(f"PASSED {PASS}  FAILED {FAIL}")
+else:
+    print("(fake smartctl not executable - windows path tests skipped)")
+
 sys.exit(1 if FAIL else 0)
