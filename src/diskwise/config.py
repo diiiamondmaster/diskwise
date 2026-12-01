@@ -18,7 +18,7 @@ DEFAULTS: dict = {
     "theme": "midnight",           # midnight | graphite | daylight | solarized | rosewood
     "accent": "#4cc2ff",           # any hex color; themes may override unless "custom"
     "font_family": "",             # "" = auto-pick per platform
-    "ui_scale": 1.0,               # 0.8 .. 1.4 global font/size multiplier
+    "ui_scale": 0,                 # 0 = auto (from screen DPI); else 0.75..1.5
     "density": "comfortable",      # compact | comfortable | spacious
     "update_interval": 5,          # seconds between drive polls
     "temperature_unit": "C",       # C | F
@@ -27,10 +27,11 @@ DEFAULTS: dict = {
     "crit_temp_c": 55,             # temperature critical threshold (Celsius)
     "sparkline_points": 40,        # history points kept per drive
     "check_updates_on_start": False,
-    "sort_drives": "model",        # model | name | temp | health | capacity
+    "sort_drives": "model",        # model | name | temp | health | capacity | problems
     "demo_mode": False,            # use fake drives (no smartctl needed)
     "geometry": "",                # "WxH" remembered window size
     "maximized": False,
+    "hidden_ids": [],              # hidden drive identities (serial / WWN / device)
 }
 
 _config_dir: Path | None = None
@@ -80,6 +81,11 @@ def load() -> dict:
         data = json.loads("\n".join(lines))
         if isinstance(data, dict):
             for k, v in data.items():
+                if k == "hidden_ids":
+                    # list-valued setting: keep as list of strings
+                    if isinstance(v, (list, tuple)):
+                        cfg[k] = [str(x) for x in v]
+                    continue
                 if k in DEFAULTS and v is not None:
                     try:
                         # coerce to the same type as the default

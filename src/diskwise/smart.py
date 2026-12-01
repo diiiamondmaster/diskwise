@@ -5,6 +5,8 @@ Design goals
 * Never blocks the UI: all smartctl calls happen from a worker thread.
 * Works on Windows (pd0, pd1 ... via --scan-open) and Linux (/dev/sdX, nvme).
 * Falls back to text parsing if smartctl is old (no --json).
+* Carries each drive's -d directive from the scan into the query, with a
+  -d auto retry, so USB bridges and odd controllers keep working.
 * Fully deterministic demo mode so the UI can be tested and showcased
   without any physical drives (config "demo_mode" or --demo flag).
 """
@@ -18,12 +20,21 @@ import re
 import shutil
 import subprocess
 import sys
+import zlib
 import time
 
 from .drive import DriveSnapshot, SmartAttr
 
 # ------------------------------------------------------------------ constants
 SMARTCTL_HINT = "Install smartmontools 7.0+"
+
+# smartmontools official Windows installer (works on x64; silent: /S).
+# Used by the "Install smartmontools" button when winget is missing
+# (Tiny11 and other de-bloated Windows builds often strip winget).
+SMARTMONTOOLS_WIN_URL = (
+    "https://github.com/smartmontools/smartmontools/releases/download/"
+    "RELEASE_7_5/smartmontools-7.5.win32-setup.exe"
+)
 
 # normalized-value weight: how heavily each attr id counts in the score
 SCORE_ATTRS = {
@@ -44,10 +55,21 @@ SCORE_ATTRS = {
 
 SCAN_CACHE_SECONDS = 30          # device list rarely changes
 
+# -d directives we understand from --scan output and may pass through
+_KNOWN_DIRECTIVES = {
+    "ata", "nvme", "scsi", "sat", "sat+megaraid", "usbjmicron", "usbprolific",
+    "usbsunplus", "usbcypress", "usbasm1352rj", "usbjmb39x", "aacraid",
+    "megaraid", "cciss", "tw_cli", "tw9x0", "areca", "ata+p", "nvme+usb",
+}
+
 
 # ------------------------------------------------------------------ discovery
 class SmartctlError(Exception):
     """smartctl missing or unusable."""
+
+    def __init__(self, msg: str, missing: bool = False):
+        super().__init__(msg)
+        self.missing = missing          # True => smartctl binary not found
 
 
 def smartctl_path(cfg: dict | None = None) -> str:
@@ -63,25 +85,76 @@ def smartctl_path(cfg: dict | None = None) -> str:
     ]
     if sys.platform == "win32":
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        lad = os.environ.get("LOCALAPPDATA", "")
         candidates = [
             rf"{pf}\smartmontools\bin\smartctl.exe",
-            rf"{pf} (x86)\smartmontools\bin\smartctl.exe",
-            "smartctl.exe",
+            rf"{pf86}\smartmontools\bin\smartctl.exe",
+            rf"{lad}\Programs\smartmontools\bin\smartctl.exe",   # per-user install
+            r"C:\ProgramData\chocolatey\bin\smartctl.exe",
+            "smartctl.exe",                                        # anywhere on PATH
         ]
-        # chocolatey puts it on PATH; also check default choco location
-        candidates += [r"C:\ProgramData\chocolatey\bin\smartctl.exe"]
     for c in candidates:
         if shutil.which(c):
             return c
     raise SmartctlError(
-        "smartctl not found. " + hint_for_platform()
+        "smartctl not found. " + hint_for_platform(), missing=True
     )
 
 
 def hint_for_platform() -> str:
     if sys.platform == "win32":
-        return "Install smartmontools: winget install smartmontools  (or from https://www.smartmontools.org)"
+        return "Click \"Install smartmontools\" to install it automatically."
     return "Install smartmontools:  sudo apt install smartmontools   (or dnf/yum/pacman equivalent)"
+
+
+def install_smartmontools_windows(progress=None) -> tuple[bool, str]:
+    """Download + silently run the official smartmontools installer.
+
+    Returns (ok, message). Runs the NSIS installer with /S (silent), then
+    verifies smartctl is reachable. Designed for Tiny11 and other builds
+    where winget is stripped or broken.
+    """
+    if sys.platform != "win32":
+        return False, "only supported on Windows"
+    import tempfile
+    import urllib.request
+    from . import USER_AGENT
+    dest = os.path.join(tempfile.gettempdir(), "smartmontools-setup.exe")
+    try:
+        if progress:
+            progress("downloading smartmontools…")
+        req = urllib.request.Request(SMARTMONTOOLS_WIN_URL,
+                                     headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress and total:
+                    progress(f"downloading smartmontools… {done * 100 // total}%")
+        if progress:
+            progress("running installer…")
+        # NSIS silent install. Elevated context is required for Program Files;
+        # if we are not elevated the installer still works but may install
+        # per-user or pop UAC - we run it and let Windows handle it.
+        subprocess.run([dest, "/S"], timeout=300, close_fds=True)
+    except Exception as e:
+        return False, f"install failed: {e}"
+    # the installer adds itself to PATH for NEW processes; also probe the
+    # default location directly for the current session
+    time.sleep(2)
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    for c in (rf"{pf}\smartmontools\bin\smartctl.exe", "smartctl.exe"):
+        if shutil.which(c):
+            os.environ["DW_SMARTCTL"] = shutil.which(c)
+            return True, "smartmontools installed"
+    return False, ("installer ran but smartctl not found - "
+                   "restart DiskWise after installation completes")
 
 
 def is_elevated() -> bool:
@@ -113,62 +186,87 @@ def _run(cmd: list[str], timeout: float = 20) -> subprocess.CompletedProcess:
     )
 
 
+def _parse_scan_line(line: str) -> dict | None:
+    """One line of `smartctl --scan` output -> meta dict (or None).
+
+    Format:  '/dev/sda -d sat # /dev/sda, SATA device'
+             'pd0 -d nvme # pd0, NVMe device'        (Windows style)
+    """
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    dev = parts[0]
+    directive = ""
+    if len(parts) >= 3 and parts[1] == "-d":
+        directive = parts[2].strip(",")
+    # keep the exact directive for querying; normalize interface for the UI
+    iface = directive if directive in _KNOWN_DIRECTIVES else ""
+    if not iface:
+        iface = "nvme" if "nvme" in line.lower() else "ata"
+    return {
+        "device": dev,
+        "directive": directive,
+        "name": _pretty_name(dev, iface),
+        "interface": "nvme" if "nvme" in iface else "ata",
+    }
+
+
 def scan_drives(cfg: dict | None = None) -> list[dict]:
-    """Return [{'device':..., 'name':..., 'interface':'ata'|'nvme'}, ...].
+    """Return [{'device','name','interface','directive'}, ...].
 
     Uses `smartctl --scan-open` when possible (reports NVMe properly),
-    falls back to `--scan`, and finally to globbing common device nodes.
-    Raises SmartctlError if smartctl is unusable.
+    falls back to `--scan`, then to Windows pd0..pd31 probing, then to
+    globbing common Linux device nodes. Raises SmartctlError (missing=True)
+    if smartctl is not installed at all.
     """
     exe = smartctl_path(cfg)
-    out = []
+    out: list[dict] = []
+    seen: set[str] = set()
     for flag in ("--scan-open", "--scan"):
         try:
-            p = _run([exe, flag], timeout=15)
+            p = _run([exe, flag, "-d", "auto"], timeout=20)
         except (subprocess.TimeoutExpired, OSError):
             continue
         for line in p.stdout.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] not in ("/dev/-d", "pd"):
-                dev = parts[0]
-                iface = parts[2].strip(",") if len(parts) >= 3 else "ata"
-                if iface not in ("ata", "nvme", "scsi", "sat", "usbjmicron", "usb"):
-                    iface = "ata"
-                out.append(
-                    {
-                        "device": dev,
-                        "name": _pretty_name(dev, iface),
-                        "interface": "nvme" if "nvme" in iface else "ata",
-                    }
-                )
+            meta = _parse_scan_line(line)
+            if meta and meta["device"] not in seen:
+                seen.add(meta["device"])
+                out.append(meta)
         if out:
             return out
-    # last resort: look for well-known device nodes directly
-    if sys.platform != "win32":
+    # Windows fallback: probe physical-drive handles pd0..pd31 directly.
+    # --scan-open needs admin rights to open handles; without elevation it
+    # prints nothing, and older smartmontools did not list pd devices.
+    if sys.platform == "win32":
+        for i in range(32):
+            try:
+                p = _run([exe, "-i", "-d", "auto", f"pd{i}"], timeout=8)
+            except (subprocess.TimeoutExpired, OSError):
+                break
+            text = p.stdout.lower()
+            if ("device model" in text or '"model_name"' in text
+                    or "model number" in text or "nvme" in text):
+                if f"pd{i}" not in seen:
+                    seen.add(f"pd{i}")
+                    out.append({"device": f"pd{i}", "directive": "",
+                                "name": f"PhysicalDrive{i}", "interface": "ata"})
+    # Linux last resort: look for well-known device nodes directly
+    if sys.platform != "win32" and not out:
         import glob as _g
         devs = sorted(_g.glob("/dev/sd?") + _g.glob("/dev/nvme[0-9]n[0-9]")
                       + _g.glob("/dev/hd?") + _g.glob("/dev/sd?[0-9]"))
-        seen = set()
+        bases = set()
         for d in devs:
             base = re.sub(r"\d+$", "", d)
-            if base in seen:
+            if base in bases:
                 continue
-            seen.add(base)
-            out.append({"device": base, "name": os.path.basename(base),
+            bases.add(base)
+            out.append({"device": base, "directive": "",
+                        "name": os.path.basename(base),
                         "interface": "nvme" if "nvme" in base else "ata"})
-    if not out and sys.platform == "win32":
-        # pd0..pd15 - ask smartctl about each; the ones that exist reply
-        for i in range(16):
-            try:
-                p = _run([exe, "-i", f"pd{i}"], timeout=8)
-                if "device model" in p.stdout.lower() or '"model":' in p.stdout:
-                    out.append({"device": f"pd{i}", "name": f"PhysicalDrive{i}",
-                                "interface": "ata"})
-            except (subprocess.TimeoutExpired, OSError):
-                break
     return out
 
 
@@ -178,22 +276,50 @@ def _pretty_name(dev: str, iface: str) -> str:
 
 
 # ------------------------------------------------------------------ queries
-def query_drive(device: str, name: str, interface: str) -> DriveSnapshot:
-    """Full query of one drive: info + health + attributes."""
+def query_drive(device: str, name: str, interface: str,
+                directive: str = "") -> DriveSnapshot:
+    """Full query of one drive: info + health + attributes.
+
+    Carries the scan's -d directive through, and retries with -d auto
+    when autodetect fails ("Unable to detect device type") - that is the
+    classic USB-bridge / controller situation.
+    """
     snap = DriveSnapshot(key=name, device=device, name=name, interface=interface)
     exe = smartctl_path()
-    args = [exe, "-a"]
-    if interface == "nvme":
-        pass  # -a works for nvme too
+    base = [exe, "-a"]
+    if directive:
+        base += ["-d", directive]
     try:
-        p = _run(args + [device], timeout=25)
+        p = _run(base + [device], timeout=25)
     except subprocess.TimeoutExpired:
         snap.error = "smartctl timeout"
         return snap
     except OSError as e:
         snap.error = f"smartctl failed: {e}"
         return snap
-    return parse_smartctl(p.stdout, p.returncode, snap)
+    snap = parse_smartctl(p.stdout, p.returncode, snap)
+    # smartctl prints "Unable to detect device type" to stdout OR stderr
+    # depending on version; check both so the retry below triggers
+    combined = (p.stdout or "") + (p.stderr or "")
+    if "unable to detect device type" in combined.lower():
+        snap.error = "unable to detect device type"
+    # retry with -d auto when autodetect failed or nothing came back
+    needs_retry = (
+        "detect device type" in (snap.error or "")
+        or (not snap.model and not snap.attrs and not snap.nvme_health
+            and not snap.error)
+    )
+    if needs_retry and directive != "auto":
+        try:
+            p2 = _run([exe, "-a", "-d", "auto", device], timeout=25)
+            snap2 = DriveSnapshot(key=name, device=device, name=name,
+                                  interface=interface)
+            snap2 = parse_smartctl(p2.stdout, p2.returncode, snap2)
+            if snap2.model or snap2.attrs or snap2.nvme_health:
+                return snap2
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return snap
 
 
 # ------------------------------------------------------------------ parsing
@@ -208,7 +334,10 @@ def parse_smartctl(text: str, returncode: int, snap: DriveSnapshot) -> DriveSnap
 
     # Permission denied? smartctl exit code bit 2 = device open failed
     low = text.lower()
-    if "permission denied" in low or returncode & 2:
+    if "permission denied" in low or "unable to detect device type" in low:
+        if "unable to detect device type" in low:
+            snap.error = "unable to detect device type"
+            return snap
         snap.error = "permission denied - needs admin/root"
         return snap
 
@@ -234,6 +363,8 @@ def _parse_json(j: dict, snap: DriveSnapshot) -> None:
     snap.firmware = str(j.get("firmware_version") or "")
     if j.get("user_capacity", {}).get("bytes"):
         snap.capacity = int(j["user_capacity"]["bytes"])
+    if j.get("logical_block_size") and j.get("user_capacity", {}).get("blocks"):
+        pass  # capacity already in bytes
 
     st = j.get("smart_status", {})
     if isinstance(st, dict):
@@ -282,7 +413,6 @@ def _parse_json(j: dict, snap: DriveSnapshot) -> None:
         return
 
     # ATA attribute table
-    snap.rotation = "SSD" if j.get("rotation_rate") == 0 else "HDD"
     rr = j.get("rotation_rate")
     if rr == 0:
         snap.rotation = "SSD"
@@ -454,7 +584,6 @@ def _score(snap: DriveSnapshot) -> None:
 
     # ATA: penalize failing / near-failing critical attributes
     score = 100.0
-    worst_fail = None
     for a in snap.attrs:
         w = SCORE_ATTRS.get(a.aid)
         if not w:
@@ -497,13 +626,13 @@ DEMO_MODELS = [
 
 
 def demo_drives(n: int = 8) -> list[dict]:
-    rng = random.Random(20260101)
     out = []
     for i in range(min(n, len(DEMO_MODELS))):
         model, kind, cap = DEMO_MODELS[i]
         out.append({
             "device": f"/dev/dw{i}",
             "name": f"dw{i}",
+            "directive": "",
             "interface": "nvme" if kind == "NVMe" else "ata",
         })
     return out
@@ -524,7 +653,9 @@ def demo_snapshot(meta: dict, idx: int, tick: int) -> DriveSnapshot:
         key=meta["name"], device=meta["device"], name=meta["name"],
         interface="nvme" if kind == "NVMe" else "ata",
         model=model, family="DiskWise Demo",
-        serial=f"DW{idx:02d}{rng.randrange(10000, 99999)}",
+        # stable serial per model+index so hidden demo drives stay hidden
+        # across restarts (mirrors real drives keeping their serials)
+        serial=f"DW{idx:02d}{zlib.crc32(model.encode()) % 100000:05d}",
         capacity=cap, firmware=f"DW{rng.randrange(1, 9)}.{rng.randrange(10, 99)}",
         rotation=kind, smart_status="PASSED",
         temperature=round(temp, 1),
@@ -568,7 +699,6 @@ def demo_snapshot(meta: dict, idx: int, tick: int) -> DriveSnapshot:
                 realloc = 1368
                 pending = 24
                 snap.smart_status = "FAILED"
-        val = lambda raw, span: max(1, 100 - raw)  # simple normalized value
         table = [
             (1, "Raw_Read_Error_Rate", 200, 51, 0, rng.randrange(0, 5)),
             (5, "Reallocated_Sector_Ct", 100, 10, realloc, max(0, 100 - realloc)),
@@ -609,6 +739,11 @@ class DriveMonitor:
         mon.refresh_now()      # from UI
         mon.stop()
     Callback runs on the worker thread; the UI marshals via `after`.
+
+    Hiding: cfg["hidden_ids"] is a set of drive identities (serial or
+    WWN). Hidden drives are not queried or shown; the identity is stable
+    across re-plugs (a USB drive keeps its serial), and across drive
+    letter / device name changes.
     """
 
     def __init__(self, cfg: dict, on_refresh=None):
@@ -622,6 +757,10 @@ class DriveMonitor:
         self.last_snapshots: list[DriveSnapshot] = []
         self._scan_at = 0.0
         self._demo_tick = 0
+        self.smartctl_missing = False   # True when scan failed: binary absent
+        # serials discovered for hidden (missing) drives, so the UI can
+        # still show "N hidden" and offer unhiding from Settings
+        self.known_serials: dict[str, dict] = {}   # serial -> {name, model, id}
 
     # ---------------- lifecycle
     def start(self):
@@ -639,9 +778,24 @@ class DriveMonitor:
     def refresh_now(self):
         self._wakeup.set()
 
+    # ---------------- identity
+    @staticmethod
+    def drive_identity(snap: DriveSnapshot) -> str:
+        """Stable per-drive identity: serial if known, else WWN, else device."""
+        for cand in (snap.serial, getattr(snap, "wwn", "") or "", snap.device):
+            c = (cand or "").strip()
+            if c:
+                return c
+        return snap.key
+
+    def hidden_ids(self) -> set:
+        h = self.cfg.get("hidden_ids")
+        if isinstance(h, (list, tuple, set)):
+            return {str(x) for x in h}
+        return set()
+
     # ---------------- internals
     def _loop(self):
-        import threading
         cycle = 0
         while not self._stop:
             try:
@@ -662,24 +816,29 @@ class DriveMonitor:
         demo = bool(self.cfg.get("demo_mode"))
         err = None
         snaps: list[DriveSnapshot] = []
+        hidden = self.hidden_ids()
 
         if demo:
             if not self.drives_meta:
                 self.drives_meta = demo_drives(8)
             self._demo_tick += 1
             for i, meta in enumerate(self.drives_meta):
-                snaps.append(demo_snapshot(meta, i, self._demo_tick))
+                s = demo_snapshot(meta, i, self._demo_tick)
+                if self.drive_identity(s) in hidden:
+                    self._remember_hidden(s)
+                    continue
+                snaps.append(s)
         else:
             now = time.time()
             if now - self._scan_at > SCAN_CACHE_SECONDS or not self.drives_meta:
                 try:
                     found = scan_drives(self.cfg)
-                    # keep meta entries that still exist, append new
                     self.drives_meta = found
                     self._scan_at = now
                 except SmartctlError as e:
                     err = str(e)
                     self.drives_meta = []
+                    self.smartctl_missing = bool(getattr(e, "missing", False))
                 except Exception as e:
                     err = f"scan failed: {e}"
             if not self.drives_meta and not err:
@@ -687,7 +846,13 @@ class DriveMonitor:
                        if is_elevated() or not needs_elevation_hint()
                        else elevation_hint())
             for meta in self.drives_meta:
-                snaps.append(query_drive(meta["device"], meta["name"], meta["interface"]))
+                s = query_drive(meta["device"], meta["name"], meta["interface"],
+                                meta.get("directive", ""))
+                if self.drive_identity(s) in hidden:
+                    self._remember_hidden(s)
+                    continue
+                snaps.append(s)
+                self._remember_visible(s)
 
         # preserve history across polls; seed new drives with a short
         # synthetic wave so the sparkline reads as a chart immediately
@@ -709,6 +874,19 @@ class DriveMonitor:
                 self.on_refresh(snaps, err)
             except Exception:
                 pass
+
+    # ---------------- hidden bookkeeping
+    def _remember_hidden(self, s: DriveSnapshot):
+        ident = self.drive_identity(s)
+        self.known_serials[ident] = {
+            "id": ident, "name": s.name, "model": s.model or s.device,
+        }
+
+    def _remember_visible(self, s: DriveSnapshot):
+        ident = self.drive_identity(s)
+        self.known_serials[ident] = {
+            "id": ident, "name": s.name, "model": s.model or s.device,
+        }
 
 
 def needs_elevation_hint() -> bool:
