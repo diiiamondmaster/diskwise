@@ -1,13 +1,40 @@
 # Troubleshooting DiskWise
 
-## "smartctl not found"
+## Windows shows no drives (or an empty card grid)
 
-DiskWise reads SMART data through `smartctl` from
-[smartmontools](https://www.smartmontools.org/). Install it:
+Three common causes, in order of likelihood — DiskWise surfaces each one
+in a banner at the top of the window:
+
+1. **smartmontools not installed.** DiskWise reads SMART through
+   `smartctl`. If it's missing you'll see a banner with an **Install
+   smartmontools** button — click it. It downloads the official
+   `smartmontools-7.5.win32-setup.exe` from the smartmontools GitHub
+   release and runs it silently. No winget needed, so this works on
+   Tiny11 and other stripped-down Windows builds. (Manual alternative:
+   `winget install smartmontools.smartmontools`, or the installer from
+   [smartmontools.org](https://www.smartmontools.org/wiki/Download).)
+   After installing, click ↻ Refresh; if the banner persists, restart
+   DiskWise so the updated PATH is picked up.
+2. **Not elevated.** SMART passthrough needs an admin handle on Windows.
+   If you launched `DiskWise.exe` directly (not via `DiskWise.bat`),
+   you'll see a banner with **Restart as Administrator** — click it and
+   accept the UAC prompt. The packaged `DiskWise.bat` requests elevation
+   automatically.
+3. **USB / bridge drives.** Drives behind some USB enclosures don't
+   answer plain queries (`Unable to detect device type`). DiskWise
+   carries each drive's `-d` directive from the scan and retries with
+   `-d auto`; if a specific bridge still fails, that enclosure does not
+   pass SMART commands at all — try a different port/enclosure.
+
+DiskWise also probes `pd0`…`pd31` directly as a fallback when
+`smartctl --scan-open` returns nothing (which is exactly what happens
+when the process is not elevated).
+
+## "smartctl not found"
 
 | OS | Command |
 |---|---|
-| Windows | `winget install smartmontools.smartmontools` (or the installer from smartmontools.org) |
+| Windows | use the in-app **Install smartmontools** button, or `winget install smartmontools.smartmontools` |
 | Debian/Ubuntu | `sudo apt install smartmontools` |
 | Fedora | `sudo dnf install smartmontools` |
 | Arch | `sudo pacman -S smartmontools` |
@@ -21,15 +48,35 @@ DiskWise checks these locations on Windows automatically:
 
 - `C:\Program Files\smartmontools\bin\smartctl.exe`
 - `C:\Program Files (x86)\smartmontools\bin\smartctl.exe`
+- `%LOCALAPPDATA%\Programs\smartmontools\bin\smartctl.exe` (per-user install)
 - `C:\ProgramData\chocolatey\bin\smartctl.exe`
 - anywhere on `PATH`
+
+## The UI looks pixelated / blurry
+
+DiskWise enables Windows per-monitor DPI awareness before the UI starts
+and auto-scales fonts to your display (150% scaling → 1.5× fonts). If it
+still looks off: Settings → UI scale, and set an explicit value. On very
+old GPU/driver combinations Tk may still rasterize some glyphs at 96 DPI
+— a driver update fixes that.
+
+## Hiding drives
+
+Click the **⨯** in the top-right corner of any drive card to hide it —
+handy for card readers, USB sticks you never want to see, or a drive you
+already know is dying. Hiding is stored **by drive serial number**
+(falling back to WWN, then device name), so a hidden USB drive stays
+hidden when you replug it, move it to another port, or its drive letter
+changes. Undo in **Settings → Hidden drives → Unhide**. Hidden drives
+are still polled; unhide to see them again.
 
 ## "Permission denied" / cards say "no data"
 
 SMART queries need privileges:
 
-- **Windows**: run `DiskWise.bat` (it requests elevation via UAC) or
-  right-click `DiskWise.exe` → *Run as administrator*.
+- **Windows**: run `DiskWise.bat` (it requests elevation via UAC), use
+  the in-app *Restart as Administrator* button, or right-click
+  `DiskWise.exe` → *Run as administrator*.
 - **Linux**: run with `sudo -E diskwise`, or set up a udev rule +
   sudoers entry so plain `smartctl` works without root:
 
@@ -54,7 +101,8 @@ failed (`SMART overall-health: FAILED!`) or a critical attribute is
 below its threshold. Back up first, then verify with
 `smartctl -a /dev/sdX` (Linux) or `smartctl -a pd0` (Windows) — the
 "SMART overall-health self-assessment test result" line is the drive's
-verdict, not Windows'.
+verdict, not Windows'. The detail view's **What's wrong** panel explains
+every problem DiskWise found, in plain English.
 
 ## The health score differs between polls
 

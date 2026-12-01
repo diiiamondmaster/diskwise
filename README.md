@@ -24,12 +24,25 @@ updater.
 - **Health scoring** — a 0–100 composite score from SMART thresholds plus
   raw error counts, not just pass/fail. Click any card for the full
   attribute table and NVMe controller stats.
+- **"What's wrong" in plain English** — unhealthy drives get a red/amber
+  card border and a problem list written for humans ("24 pending
+  sectors — back up now"), not just SMART numbers. Sort by *problems*
+  to see the sickest drives first.
+- **Hide drives** — click ⨯ on any card to hide it (a USB stick you
+  don't care about, a card reader…). Hiding is remembered by drive
+  serial number, so it sticks across replug and drive-letter changes.
+  Undo any time in Settings → Hidden drives.
 - **Fully customizable** — 5 themes (Midnight, Graphite, Daylight,
   Solarized, Rosewood), custom accent color, font picker, UI scale
-  (0.75×–1.5×), compact/comfortable/spacious density, °C/°F, poll
+  (auto-detects your display's DPI so text stays crisp instead of
+  blurry/pixelated), compact/comfortable/spacious density, °C/°F, poll
   interval, temperature thresholds, drive sort order.
 - **In-app updater** — the ⤓ Update button checks this repo's Releases,
   downloads the new version and restarts DiskWise. No reinstall needed.
+- **Windows-friendly** — if smartmontools is missing, DiskWise offers to
+  install it straight from its official GitHub release (works on Tiny11
+  and other de-bloated Windows where winget is absent), plus one-click
+  *Restart as Administrator* (SMART needs elevation).
 - **Demo mode** — run with `--demo` to see the UI with 8 fake drives
   (including a failing one) — great for trying themes without drives.
 
@@ -39,12 +52,15 @@ updater.
 
 1. Install [Python 3.9+](https://www.python.org/downloads/) if you don't
    have it (tick **Add python.exe to PATH**).
-2. Install smartmontools (needed to read SMART data):
-   `winget install smartmontools.smartmontools`
-3. Download **`DiskWise-win64.zip`** from
+2. Download **`DiskWise-win64.zip`** from
    [Releases](https://github.com/diiiamondmaster/diskwise/releases),
    extract, run **`DiskWise.bat`** (it asks for admin — SMART data
    needs it).
+3. If smartmontools is missing, DiskWise shows an **Install
+   smartmontools** button that downloads and silently installs it from
+   the official smartmontools release — no winget needed (works on
+   Tiny11). You can also install it manually:
+   `winget install smartmontools.smartmontools`
 
 Or the one-liner in PowerShell (installs Python deps, smartmontools if
 missing, the app, and a Start Menu shortcut):
