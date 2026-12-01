@@ -63,7 +63,7 @@ class DriveCard(tk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
-        # ---- header: name + type + model
+        # ---- header: name + type + model + hide button
         head = tk.Frame(self, bg=t["surface"])
         head.grid(row=0, column=0, sticky="ew", padx=pad, pady=(pad, 4))
         head.columnconfigure(1, weight=1)
@@ -72,14 +72,23 @@ class DriveCard(tk.Frame):
         kind = self.snap.rotation or ("NVMe" if self.snap.is_nvme() else "HDD")
         tk.Label(head, text=kind, bg=t["surface"], fg=t["text_dim"],
                  font=t.f_small).grid(row=0, column=2, sticky="e")
+        hide = tk.Label(head, text="⨯", bg=t["surface"], fg=t["text_dim"],
+                        font=t.f_small, cursor="hand2", padx=4)
+        hide.grid(row=0, column=3, sticky="e")
+        hide.bind("<Button-1>",
+                  lambda e=None: self.app.hide_drive(self.snap))
+        hide.bind("<Enter>", lambda e=None: hide.configure(fg=t["warn"]))
+        hide.bind("<Leave>", lambda e=None: hide.configure(fg=t["text_dim"]))
+        Tooltip(hide, "Hide this drive from the dashboard (undo in "
+                      "Settings → Hidden drives)", t)
         self._model_txt = self.snap.model or self.snap.device
         self.model_lbl = tk.Label(head, text=self._elide(self._model_txt, 34),
                                   bg=t["surface"], fg=t["text"],
                                   font=t.f_body, anchor="w")
-        self.model_lbl.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.model_lbl.grid(row=1, column=0, columnspan=4, sticky="ew")
         Tooltip(self.model_lbl, lambda: self._model_txt, t)
 
-        # ---- middle: gauge | temp + status pill
+        # ---- middle: gauge | temp + status pill + problem headline
         body = tk.Frame(self, bg=t["surface"])
         body.grid(row=1, column=0, sticky="nsew", padx=pad, pady=2)
         body.columnconfigure(1, weight=1)
@@ -101,6 +110,11 @@ class DriveCard(tk.Frame):
         self.status_lbl = tk.Label(info, bg=t["surface"], font=t.f_small_b,
                                    anchor="w", padx=8, pady=2)
         self.status_lbl.grid(row=2, column=0, sticky="w", pady=(5, 0))
+        # plain-English problem headline (unhealthy drives)
+        self.problem_lbl = tk.Label(info, text="", bg=t["surface"],
+                                    font=t.f_small, anchor="w", wraplength=190,
+                                    justify="left")
+        self.problem_lbl.grid(row=3, column=0, sticky="w", pady=(3, 0))
 
         # ---- sparkline: full card width, own row
         self.spark = Sparkline(self, t, self.snap.temp_history,
@@ -123,6 +137,14 @@ class DriveCard(tk.Frame):
         c_health = t.score_color(s.health_score)
         self.gauge.set_score(s.health_score, c_health)
 
+        # attention border: red for failing, amber for warning - the card
+        # itself flags unhealthy drives before any number is read
+        border = t["bad"] if s.overall_health == "failing" else (
+            t["warn"] if s.overall_health == "warning" else t["border"])
+        self.configure(highlightbackground=border,
+                       highlightthickness=2 if s.overall_health in
+                       ("failing", "warning") else 1)
+
         temp_txt, temp_c = self.app.format_temp(s.temperature)
         self.temp_lbl.configure(text=temp_txt, fg=t.temp_color(s.temperature))
         sub = []
@@ -137,6 +159,18 @@ class DriveCard(tk.Frame):
             text=("  " + s.status_word() + "  "), bg=c_health,
             fg="#10141c" if c_health != t["text_dim"] else t["text"])
 
+        # plain-English problem headline (first problem only; full list in
+        # the detail view)
+        probs = s.problems(self.app.cfg.get("warn_temp_c", 45),
+                           self.app.cfg.get("crit_temp_c", 55))
+        if probs and not s.error:
+            self.problem_lbl.configure(
+                text="⚠ " + probs[0][0], fg=t.health_color(s.overall_health))
+            Tooltip(self.problem_lbl,
+                    lambda: "\n\n".join(f"{h}\n{d}" for h, d in probs), t)
+        else:
+            self.problem_lbl.configure(text="")
+
         self.spark.set_data(s.temp_history, t.temp_color(s.temperature))
 
         # chips: worst attributes
@@ -144,7 +178,7 @@ class DriveCard(tk.Frame):
             c.destroy()
         self._chips = []
         if s.error:
-            self._add_chip("⚠ " + s.error, t["warn"])
+            self._add_chip("⚠ " + s.error, t["warn"], "#10141c")
             return
         for a in s.worst_attrs(3):
             label = s.friendly_attr_name(a)
@@ -290,12 +324,28 @@ class CardGridPage(tk.Frame):
 
     def _sorted(self, snaps: list[DriveSnapshot]) -> list[DriveSnapshot]:
         mode = self.app.cfg.get("sort_drives", "model")
+        wt = self.app.cfg.get("warn_temp_c", 45)
+        ct = self.app.cfg.get("crit_temp_c", 55)
+
+        def sev(s: DriveSnapshot):
+            """0 healthy .. 3 failing - worse sorts first in 'problems' mode."""
+            if s.overall_health == "failing":
+                return 3
+            if s.overall_health == "warning":
+                return 2
+            if s.overall_health == "unknown":
+                return 1
+            return 0
+
         keyfns = {
             "model": lambda s: (s.model or s.name).lower(),
             "name": lambda s: s.name.lower(),
-            "temp": lambda s: -(s.temperature or -1),
+            "temp": lambda s: (-(s.temperature or -1), s.name),
             "health": lambda s: (s.health_score, s.name),
-            "capacity": lambda s: -s.capacity,
+            "capacity": lambda s: (-s.capacity, s.name),
+            # problems-first: failing before warning before healthy, then by
+            # how many distinct problems each drive has
+            "problems": lambda s: (-sev(s), -len(s.problems(wt, ct)), s.name),
         }
         k = keyfns.get(mode, keyfns["model"])
         return sorted([s for s in snaps], key=k)
@@ -483,13 +533,45 @@ class DetailPage(tk.Frame):
         # badge fg: dark text on colored bg
         self.health_badge.configure(fg="#10141c")
 
+        # ---- "What's wrong" panel: plain-English problem list
+        probs = s.problems(self.app.cfg.get("warn_temp_c", 45),
+                           self.app.cfg.get("crit_temp_c", 55))
+        row_hint = 1
+        if probs:
+            pframe = tk.Frame(body, bg=t["surface"], highlightbackground=t.health_color(s.overall_health),
+                              highlightthickness=1)
+            pframe.grid(row=1, column=0, columnspan=3, sticky="ew",
+                        padx=pad, pady=(0, 8))
+            tk.Label(pframe, text="What's wrong with this drive",
+                     bg=t["surface"], fg=t.health_color(s.overall_health),
+                     font=t.f_h2, anchor="w").pack(fill="x", padx=pad,
+                                                   pady=(pad, 2))
+            for headline, detail in probs:
+                pl = tk.Label(pframe, text="• " + headline, bg=t["surface"],
+                              fg=t["text"], font=t.f_body_b, anchor="w")
+                pl.pack(fill="x", padx=pad)
+                dl = tk.Label(pframe, text=detail, bg=t["surface"],
+                              fg=t["text_dim"], font=t.f_small, anchor="w",
+                              wraplength=620, justify="left")
+                dl.pack(fill="x", padx=(pad + 14, pad))
+            tk.Frame(pframe, bg=t["surface"], height=4).pack()
+            row_hint = 2
+        elif not s.error:
+            ok = tk.Label(body, text="✓ No problems detected — all monitored "
+                          "SMART values are within normal range.",
+                          bg=t["bg"], fg=t["ok"], font=t.f_body, anchor="w")
+            ok.grid(row=1, column=0, columnspan=3, sticky="w", padx=pad,
+                    pady=(0, 4))
+            row_hint = 2
+
         # ---- attribute table
         tk.Label(body, text="SMART attributes", bg=t["bg"], fg=t["text"],
                  font=t.f_h2, anchor="w").grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=pad, pady=(0, 4))
+            row=row_hint, column=0, columnspan=3, sticky="w", padx=pad,
+            pady=(0, 4))
         table = tk.Frame(body, bg=t["surface"], highlightbackground=t["border"],
                          highlightthickness=1)
-        table.grid(row=2, column=0, columnspan=3, sticky="ew", padx=pad)
+        table.grid(row=row_hint + 1, column=0, columnspan=3, sticky="ew", padx=pad)
         table.columnconfigure(1, weight=1)
         headers = ["ID", "Attribute", "Value", "Worst", "Thresh", "Raw"]
         for c, htxt in enumerate(headers):
@@ -525,7 +607,8 @@ class DetailPage(tk.Frame):
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.measured_at))
         tk.Label(body, text=f"Last polled {ts} · smartctl {self.app.smartctl_version}",
                  bg=t["bg"], fg=t["text_dim"], font=t.f_tiny, anchor="w").grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=pad, pady=(6, 0))
+            row=row_hint + 2, column=0, columnspan=3, sticky="w", padx=pad,
+            pady=(6, 0))
 
     @staticmethod
     def _hours(h):
@@ -626,10 +709,14 @@ class SettingsPanel(tk.Toplevel):
 
         f = row_frame()
         f.columnconfigure(0, weight=1)
-        tk.Label(f, text=f"UI scale  ({self.app.cfg['ui_scale']:.2f}×)",
+        scale_cfg = float(self.app.cfg["ui_scale"] or 0)
+        scale_txt = ("auto" if scale_cfg <= 0
+                     else f"{scale_cfg:.2f}×")
+        tk.Label(f, text=f"UI scale  ({scale_txt}, effective {self.app.theme.scale:.2f}×)",
                  bg=t["bg"], fg=t["text"], font=t.f_body,
                  name="scale_lbl").grid(row=0, column=0, sticky="w", pady=3)
-        self.scale_var = tk.DoubleVar(value=self.app.cfg["ui_scale"])
+        self.scale_var = tk.DoubleVar(value=scale_cfg if scale_cfg > 0
+                                      else self.app.theme.scale)
         sc = tk.Scale(f, from_=0.75, to=1.5, resolution=0.05, orient="horizontal",
                       variable=self.scale_var, showvalue=False, length=150,
                       bg=t["bg"], fg=t["text"], troughcolor=t["surface2"],
@@ -673,8 +760,8 @@ class SettingsPanel(tk.Toplevel):
                  font=t.f_body).grid(row=0, column=0, sticky="w", pady=3)
         self.sort_var = tk.StringVar(value=self.app.cfg["sort_drives"])
         self._styled_combobox(
-            self.sort_var and f, self.sort_var,
-            ["model", "name", "temp", "health", "capacity"],
+            f, self.sort_var,
+            ["problems", "health", "temp", "model", "name", "capacity"],
             width=18).grid(row=0, column=1, sticky="e")
         self.sort_var.trace_add("write", self._on_sort)
 
@@ -711,6 +798,12 @@ class SettingsPanel(tk.Toplevel):
                 highlightthickness=0, bd=0, cursor="head2" if False else "hand2")
             chk.grid(row=0, column=1, sticky="e")
 
+        # ---------------- hidden drives
+        section("Hidden drives")
+        self._hidden_frame = row_frame()
+        self._hidden_frame.columnconfigure(0, weight=1)
+        self._render_hidden()
+
         # ---------------- footer
         f = row_frame()
         f.columnconfigure(0, weight=1)
@@ -724,6 +817,48 @@ class SettingsPanel(tk.Toplevel):
         b.grid(row=0, column=1, sticky="e", pady=(8, 0))
         row += 1
         tk.Frame(outer, bg=t["bg"], height=pad).grid(row=row, column=0)
+
+    def _render_hidden(self):
+        """List hidden drives with Unhide buttons; empty-state text if none.
+
+        Identities are serial numbers (or WWN/device fallback), so hiding
+        sticks across replug and drive-letter changes - a hidden USB
+        drive stays hidden when it comes back.
+        """
+        t = self.theme
+        for w in self._hidden_frame.winfo_children():
+            w.destroy()
+        hidden = [str(x) for x in (self.app.cfg.get("hidden_ids") or [])]
+        if not hidden:
+            tk.Label(self._hidden_frame,
+                     text="No hidden drives. Hide a drive with the ⨯ on its "
+                          "card.", bg=t["bg"], fg=t["text_dim"],
+                     font=t.f_small, anchor="w").grid(row=0, column=0,
+                                                      sticky="w", pady=2)
+            return
+        for i, ident in enumerate(hidden):
+            known = self.app.monitor.known_serials.get(ident, {})
+            label = known.get("model") or ident
+            name = known.get("name", "")
+            shown = f"{name} — {label}" if name and name != label else label
+            tk.Label(self._hidden_frame, text=self._elide_str(shown, 46),
+                     bg=t["bg"], fg=t["text"], font=t.f_small, anchor="w",
+                     ).grid(row=i, column=0, sticky="w", pady=2)
+            ub = tk.Label(self._hidden_frame, text="Unhide", bg=t["surface2"],
+                          fg=t["accent"], font=t.f_small, padx=8, pady=2,
+                          cursor="hand2")
+            ub.grid(row=i, column=1, sticky="e")
+            ub.bind("<Button-1>",
+                    lambda e=None, idt=ident: self._unhide(idt))
+
+    def _unhide(self, ident: str):
+        self.app.unhide_drive(ident)
+        self._render_hidden()
+
+    @staticmethod
+    def _elide_str(s: str, n: int) -> str:
+        s = s.strip()
+        return s if len(s) <= n else s[: n - 1] + "…"
 
     # ------------------------------------------------------------------ helpers
     def _styled_combobox(self, parent, var, values, width=16):
